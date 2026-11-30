@@ -220,4 +220,74 @@ function okResult(ticker) {
   assert.equal(mails.length, 0);
 }
 
-console.log('PASS: Apps Script skips non-retryable 500 retries, recovers transient 503, and includes failure diagnostics.');
+// 3. HTTP 429 (both item-level and batch-level) IS retryable: recovers once and
+//    queues persistent 429 into scan.retry with summarized error mail.
+{
+  const itemCalls = {};
+  const { sandbox, propsStore, mails } = buildSandbox(req => {
+    const body = JSON.parse(req.payload);
+    const results = body.items.map(it => {
+      itemCalls[it.ticker] = (itemCalls[it.ticker] || 0) + 1;
+      if (it.ticker === '069500' && itemCalls[it.ticker] === 1) {
+        return { ticker: it.ticker, status: 429, error: 'RATE_LIMITED', retryable: true };
+      }
+      return { ticker: it.ticker, status: 200, result: okResult(it.ticker) };
+    });
+    return {
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({ ok: true, engine_version: 'three-lists-v3-m30', results }),
+    };
+  });
+
+  const res = sandbox.umTick5mM30(new Date('2026-11-30T10:15:00+09:00'));
+  assert.equal(res.status, 'OK');
+  assert.equal(res.errors, 0);
+  assert.equal(itemCalls['069500'], 2, 'item-level 429 must be retried in same slot');
+  assert.equal(mails.length, 0);
+  assert.equal(JSON.parse(propsStore.UM2_P0_SCAN_ACTIVE).retry.length, 0);
+}
+{
+  let batchAttempts = 0;
+  const { sandbox, propsStore, mails } = buildSandbox(() => {
+    batchAttempts += 1;
+    return {
+      getResponseCode: () => 429,
+      getContentText: () => 'Too Many Requests',
+    };
+  });
+
+  const res = sandbox.umTick5mM30(new Date('2026-11-30T10:20:00+09:00'));
+  assert.equal(res.status, 'PARTIAL');
+  assert.ok(batchAttempts > 1, 'batch-level 429 must be retried');
+  const checkpoint = JSON.parse(propsStore.UM2_P0_SCAN_ACTIVE);
+  assert.ok(checkpoint.retry.length > 0, 'persistent 429 must enqueue retry tickers');
+  assert.equal(mails.length, 1);
+  assert.ok(mails[0].body.includes('BATCH_HTTP_429'));
+}
+
+// 4. Preserved live Dual VWAP / Six-Signal symbols & trigger entrypoints coexist
+//    with PR #13 diagnostics helper.
+{
+  const { sandbox } = buildSandbox(() => ({
+    getResponseCode: () => 200,
+    getContentText: () => JSON.stringify({ ok: true, engine_version: 'three-lists-v3-m30', results: [] }),
+  }));
+  for (const fn of [
+    'umPlanDualVwap_M30', 'umDualVwapTitle_M30', 'umSixSignalVisual_M30',
+    'umErrorSummary_M30', 'umDailyObvWma9Gate_M30', 'umStopNotified_M30',
+    'umTrackBreakeven_M30', 'umTick5mM30',
+  ]) {
+    assert.equal(typeof sandbox[fn], 'function', `${fn} must exist on live sandbox`);
+  }
+  assert.equal(vm.runInContext('UM30_DUAL_VWAP_KEY', sandbox), 'DAILY_DUAL_VWAP_BREAKOUT');
+  const summary = sandbox.umErrorSummary_M30([
+    [new Date(), '000490', 'HELD', 'ERROR', false, '', 'INTERNAL_NameError'],
+    [new Date(), '069500', 'ETF', 'ERROR', false, '', 'BATCH_HTTP_429'],
+    [new Date(), '114800', 'ETF', 'ERROR', false, '', 'BATCH_HTTP_429'],
+  ]);
+  assert.ok(summary.includes('BATCH_HTTP_429:2'));
+  assert.ok(summary.includes('INTERNAL_NameError:1'));
+  assert.ok(summary.includes('000490'));
+}
+
+console.log('PASS: Apps Script preserves live Dual VWAP/Six-Signal, retries 429/503, skips 500, and summarizes errors.');
