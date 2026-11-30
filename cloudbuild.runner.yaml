@@ -21,6 +21,8 @@
 # Artifact Registry repository-wide immutable tags are a required precondition.
 # This file checks that setting but never changes repository settings.
 
+serviceAccount: 'projects/stock-monitoring-prod/serviceAccounts/market-briefing-runner-build@stock-monitoring-prod.iam.gserviceaccount.com'
+
 steps:
   # 1. Fail closed on wrong project, invalid SHA, or mutable Artifact Registry tags.
   - name: 'gcr.io/cloud-builders/gcloud'
@@ -39,12 +41,12 @@ steps:
           exit 1
         }
 
-        gcloud artifacts repositories describe stockbot-repo \
+        gcloud artifacts repositories describe market-briefing-runner-images \
           --project="$PROJECT_ID" \
           --location=asia-northeast3 \
           --format='value(dockerConfig.immutableTags)' > /tmp/stockbot-immutable-tags
         grep -E '^(True|true)$' /tmp/stockbot-immutable-tags >/dev/null || {
-          echo "[FAIL] Artifact Registry stockbot-repo must have immutable tags enabled."
+          echo "[FAIL] Artifact Registry market-briefing-runner-images must have immutable tags enabled."
           echo "[INFO] This build does not change repository settings."
           exit 1
         }
@@ -188,7 +190,7 @@ steps:
       - '--label'
       - 'org.opencontainers.image.revision=${_GIT_SHA}'
       - '-t'
-      - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}'
+      - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}'
       - '.'
 
   # 6. Verify OCI metadata before the image is pushed.
@@ -198,16 +200,16 @@ steps:
     args:
       - '-ceu'
       - |
-        docker image inspect --format='{{ index .Config.Labels "org.opencontainers.image.revision" }}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-revision
+        docker image inspect --format='{{ index .Config.Labels "org.opencontainers.image.revision" }}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-revision
         grep -Fx '${_GIT_SHA}' /tmp/stockbot-image-revision >/dev/null
 
-        docker image inspect --format='{{json .Config.Entrypoint}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-entrypoint
+        docker image inspect --format='{{json .Config.Entrypoint}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-entrypoint
         grep -Fx '["python","cloud_runner.py"]' /tmp/stockbot-image-entrypoint >/dev/null
 
-        docker image inspect --format='{{.Config.WorkingDir}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-workingdir
+        docker image inspect --format='{{.Config.WorkingDir}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-workingdir
         grep -Fx '/app' /tmp/stockbot-image-workingdir >/dev/null
 
-        docker image inspect --format='{{.Config.User}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-user
+        docker image inspect --format='{{.Config.User}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-user
         grep -Fx 'stockbot' /tmp/stockbot-image-user >/dev/null
 
         echo "[OK] OCI revision, entrypoint, working directory, and runtime user verified."
@@ -231,7 +233,7 @@ steps:
       - 'TZ=Asia/Seoul'
       - '--entrypoint'
       - 'python'
-      - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}'
+      - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}'
       - '-c'
       - |
         import os
@@ -313,7 +315,7 @@ steps:
 # Cloud Build pushes this one image only after all seven steps succeed.
 # No :latest tag is created or pushed.
 images:
-  - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}'
+  - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}'
 
 substitutions:
   _GIT_SHA: 'REPLACE_WITH_FULL_40_CHARACTER_COMMIT_SHA'
