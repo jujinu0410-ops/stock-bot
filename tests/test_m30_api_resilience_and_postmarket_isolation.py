@@ -462,7 +462,10 @@ class TestDecoupledPostmarketStages(unittest.TestCase):
         bad_snapshot = {
             "quotes": {},
             "flows": {},
-            "errors": ["KOSPI: KIS 지수 보완 실패 (ValueError)", "KOSDAQ: KIS 지수 보완 실패 (ValueError)"],
+            "errors": [
+                "KOSPI: 키움(ka20001) 지수 조회/검증 실패 (ValueError)",
+                "KOSDAQ: 키움(ka20001) 지수 조회/검증 실패 (ValueError)",
+            ],
         }
 
         def validate_fail(_snap):
@@ -515,7 +518,7 @@ class TestDecoupledPostmarketStages(unittest.TestCase):
         cur_blob = self.client.bucket("test-bucket").blob("stockbot-state/current.json")
         gen = cur_blob.generation
         positions = [{"stock_code": "000490", "stock_name": "대동", "quantity": 10, "current_price": 10000}]
-        bad_snap = {"quotes": {}, "flows": {}, "errors": ["KOSPI: KIS credentials missing"]}
+        bad_snap = {"quotes": {}, "flows": {}, "errors": ["KOSPI: 키움(ka20001) 지수 조회/검증 실패 (RequestException)"]}
 
         def fail_b(_s):
             raise ValueError("BRIEFING_CORE_QUOTES_MISSING")
@@ -535,7 +538,7 @@ class TestDecoupledPostmarketStages(unittest.TestCase):
         self.assertEqual(status_b["stages"], {"account_sync": "SUCCESS", "market_quotes": "FAILED", "briefing": "SKIPPED"})
         self.assertEqual(status_b["error_code"], "BRIEFING_CORE_QUOTES_MISSING")
         self.assertIn("QUOTE:KOSPI", status_b["missing_markets"])
-        self.assertEqual(status_b["provider_errors"], ["KOSPI: KIS credentials missing"])
+        self.assertEqual(status_b["provider_errors"], ["KOSPI: 키움(ka20001) 지수 조회/검증 실패 (RequestException)"])
 
         # Now run full A -> B -> C recovery with valid market data & mock notifier
         cur_blob = self.client.bucket("test-bucket").blob("stockbot-state/current.json")
@@ -730,47 +733,67 @@ class TestVerificationGatesA_B_C(unittest.TestCase):
         self.assertIn("daily_dual_vwap", wire)
         self.assertIsNotNone(wire["technical"]["vwap26"])
 
-    def test_14_kis_credentials_missing_and_expired_secret_free_diagnostics(self):
-        """14. KIS missing or expired credentials record explicit error codes without leaking secrets."""
-        from src.notifications.market_briefing_data import MarketBriefingCollector
+    def test_14_scenario_7_kiwoom_only_without_kis_credentials_succeeds(self):
+        """14. Scenario 7: With zero KIS credentials in env, Kiwoom-only MarketBriefingCollector & rendering succeed."""
+        from src.notifications.market_briefing_data import (
+            MarketBriefingCollector,
+            account_holdings,
+            assert_dispatchable,
+        )
+        from src.notifications.market_briefing_renderer import render_market_briefing
 
         kiwoom = MagicMock()
         kiwoom.access_token = "LIVE_MOCK_KW"
         http = MagicMock()
-        kw_resp = MagicMock()
-        kw_resp.status_code = 200
-        kw_resp.headers = {"cont-yn": "N"}
-        kw_resp.json.return_value = {"return_code": "1"}  # Trigger KIS fallback for indices
-        http.post.return_value = kw_resp
 
-        collector = MarketBriefingCollector(kiwoom, session=http, clock=lambda: datetime.fromisoformat("2026-11-30T15:50:15+09:00"))
-        with patch("time.sleep", return_value=None):
-            with patch.dict(os.environ, {"KIS_APP_KEY": "", "KIS_APP_SECRET": ""}, clear=False):
-                with self.assertLogs("stock_system", level="WARNING") as cm_missing:
-                    snap_missing = collector.collect("2026-11-30T15:50:10+09:00", "1550")
-        self.assertTrue(any("KIS_CREDENTIALS_MISSING" in err for err in snap_missing["errors"]))
-        self.assertTrue(any("KIS_CREDENTIALS_MISSING" in line for line in cm_missing.output))
-
-        # Test HTTP 401 OAuth rejection & verify zero credential leakage
-        secret_key = "DO_NOT_LEAK_KEY_98765"
-        secret_val = "DO_NOT_LEAK_SECRET_43210"
-        oauth_401 = MagicMock()
-        oauth_401.status_code = 401
+        index_bodies = {
+            ("0", "001"): {"return_code": "0", "cur_prc": "2500.00", "pred_pre": "12.50", "pred_pre_sig": "2", "flu_rt": "0.50", "inds_cur_prc_tm": [{"tm_n": "153000", "cur_prc_n": "2500.00"}]},
+            ("1", "101"): {"return_code": "0", "cur_prc": "720.00", "pred_pre": "3.20", "pred_pre_sig": "2", "flu_rt": "0.45", "inds_cur_prc_tm": [{"tm_n": "153000", "cur_prc_n": "720.00"}]},
+            ("2", "201"): {"return_code": "0", "cur_prc": "330.00", "pred_pre": "1.50", "pred_pre_sig": "2", "flu_rt": "0.46", "inds_cur_prc_tm": [{"tm_n": "153000", "cur_prc_n": "330.00"}]},
+        }
+        flow_bodies = {
+            "0": {"return_code": "0", "inds_netprps": [{"inds_cd": "001", "frgnr_netprps": "1200", "orgn_netprps": "800", "ind_netprps": "-1900"}]},
+            "1": {"return_code": "0", "inds_netprps": [{"inds_cd": "101", "frgnr_netprps": "300", "orgn_netprps": "150", "ind_netprps": "-420"}]},
+        }
 
         def post_router(url, **kwargs):
-            return oauth_401 if "tokenP" in url else kw_resp
+            api_id = (kwargs.get("headers") or {}).get("api-id")
+            body = kwargs.get("json") or {}
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.headers = {"cont-yn": "N"}
+            if api_id == "ka20001":
+                resp.json.return_value = index_bodies[(body["mrkt_tp"], body["inds_cd"])]
+            elif api_id == "ka10051":
+                resp.json.return_value = flow_bodies[body["mrkt_tp"]]
+            else:
+                raise AssertionError(f"Unexpected Kiwoom API: {api_id}")
+            return resp
 
         http.post.side_effect = post_router
-        collector2 = MarketBriefingCollector(kiwoom, session=http, clock=lambda: datetime.fromisoformat("2026-11-30T15:50:15+09:00"))
-        with patch("time.sleep", return_value=None):
-            with patch.dict(os.environ, {"KIS_APP_KEY": secret_key, "KIS_APP_SECRET": secret_val}, clear=False):
-                with self.assertLogs("stock_system", level="WARNING") as cm_auth:
-                    snap_auth = collector2.collect("2026-11-30T15:50:10+09:00", "1550")
-        self.assertTrue(any("KIS_AUTH_EXPIRED_OR_REJECTED" in err for err in snap_auth["errors"]))
-        joined_logs = "\n".join(cm_auth.output) + "\n".join(snap_auth["errors"])
-        self.assertIn("KIS_AUTH_EXPIRED_OR_REJECTED", joined_logs)
-        self.assertNotIn(secret_key, joined_logs)
-        self.assertNotIn(secret_val, joined_logs)
+        collector = MarketBriefingCollector(kiwoom, session=http, clock=lambda: datetime.fromisoformat("2026-11-30T15:50:15+09:00"))
+        clean_env = {k: v for k, v in os.environ.items() if "KIS" not in k.upper()}
+        with patch.dict(os.environ, clean_env, clear=True), patch("time.sleep", return_value=None):
+            snap = collector.collect("2026-11-30T15:50:10+09:00", "1550")
+            assert_dispatchable(snap)
+            html = render_market_briefing(snap, account_holdings(self._valid_positions()))
+
+        self.assertEqual(snap["errors"], [])
+        self.assertEqual(snap["provider_mode"], "KIWOOM_ONLY")
+        self.assertTrue(all("api.kiwoom.com" in c.args[0] for c in http.post.call_args_list))
+        self.assertFalse(http.get.called)
+        self.assertIn('data-report-kind="MARKET_BRIEFING"', html)
+        self.assertNotIn("KIS", html)
+        self.assertNotIn("선물", html)
+
+        # Also run end-to-end CloudRunner.run() with zero KIS env vars present
+        with patch.dict(os.environ, clean_env, clear=True):
+            with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
+                runner0 = self._new_briefing_runner()
+                self._seed_intraday_1335_bundle(runner0)
+            runner, res = self._run_live_wired_runner(positions=self._valid_positions(), snapshot=snap)
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertTrue(runner.state_adapter.has_dispatch_receipt(runner.run_id))
 
     def _run_live_wired_runner(
         self,
@@ -816,48 +839,60 @@ class TestVerificationGatesA_B_C(unittest.TestCase):
         self.assertTrue(cur_meta["manifest"]["metadata"]["postmarket_1550_synced"])
 
     def test_16_stage_abc_scenario_2_account_ok_market_fail_saves_account_and_allows_retry(self):
-        """16. Scenario 2: Market quote missing leaves validated Stage A account bundle committed in GCS."""
+        """16. Scenario 2: Kiwoom market quote failure leaves validated Stage A account bundle committed in GCS."""
         with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
             runner0 = self._new_briefing_runner()
             self._seed_intraday_1335_bundle(runner0)
-        bad_snap = {"quotes": {}, "flows": {}, "errors": ["KOSPI: KIS 지수 보완 실패 (KIS_CREDENTIALS_MISSING)"]}
+        bad_snap = {"quotes": {}, "flows": {}, "errors": ["KOSPI: 키움(ka20001) 지수 조회/검증 실패 (RequestException)"]}
         runner, res = self._run_live_wired_runner(positions=self._valid_positions(), snapshot=bad_snap)
         self.assertEqual(res["status"], "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED")
         self.assertFalse(runner.state_adapter.has_dispatch_receipt(runner.run_id))
         cur_meta = json.loads(self.client.bucket("test-bucket").blob("stockbot-state/current.json")._data.decode("utf-8"))
         self.assertEqual(cur_meta["run_id"], "20261130_POSTMARKET_1550_ACCOUNT_SYNC")
+        self.assertTrue(cur_meta["manifest"]["metadata"]["postmarket_1550_synced"])
         self.assertEqual(runner._detect_state(), _SM_FRESH)
 
     def test_17_stage_abc_scenario_3_account_fail_market_ok_aborts_before_gcs(self):
-        """17. Scenario 3: Corrupt/empty live account positions fail closed and never overwrite prior 13:35 bundle."""
+        """17. Scenario 3: Corrupt/empty/missing-avg account fails closed, never commits GCS, and records Stage B OK."""
         with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
             runner0 = self._new_briefing_runner()
             init_gen = self._seed_intraday_1335_bundle(runner0)
+        bad_avg_pos = self._valid_positions()
+        bad_avg_pos[0]["avg_buy_price"] = 0
         with self.assertRaises(ValueError):
-            self._run_live_wired_runner(positions=[], snapshot=self._valid_snapshot())
+            self._run_live_wired_runner(positions=bad_avg_pos, snapshot=self._valid_snapshot())
         blob = self.client.bucket("test-bucket").blob("stockbot-state/current.json")
         self.assertEqual(blob.generation, init_gen)
         cur_meta = json.loads(blob._data.decode("utf-8"))
         self.assertEqual(cur_meta["run_id"], "20261130_INTRADAY_1335")
+        status_path = self.state_dir / "logs" / "stage_status_20261130_POSTMARKET_1550.json"
+        status_doc = json.loads(status_path.read_text(encoding="utf-8"))
+        self.assertEqual(status_doc["stages"], {"account_sync": "FAILED", "market_quotes": "SUCCESS", "briefing": "SKIPPED"})
+        self.assertEqual(status_doc["failure_stage"], "ACCOUNT_SYNC")
+        self.assertFalse(status_doc["postmarket_1550_synced"])
+        self.assertFalse(runner0.state_adapter.has_dispatch_receipt("20261130_POSTMARKET_1550"))
 
     def test_18_stage_abc_scenario_4_account_fail_market_fail(self):
-        """18. Scenario 4: Both account & market broken fails cleanly at Stage A without calling Stage B."""
+        """18. Scenario 4: Both Kiwoom account & Kiwoom market broken records BOTH stage failures independently."""
         with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
             runner0 = self._new_briefing_runner()
             init_gen = self._seed_intraday_1335_bundle(runner0)
-        with patch("src.notifications.market_briefing_data.MarketBriefingCollector") as col_cls:
-            with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
-                with patch("src.api.kiwoom_api.KiwoomAPIClient", return_value=MagicMock()):
-                    with patch("src.engine.portfolio_manager.PortfolioManager") as pm_cls:
-                        pm_cls.return_value.sync_portfolio_from_kiwoom.return_value = [{"stock_code": "BAD", "quantity": 0, "current_price": -5}]
-                        runner = self._new_briefing_runner()
-                        with self.assertRaises(ValueError):
-                            runner.run()
-        col_cls.return_value.collect.assert_not_called()
+        bad_snap = {"quotes": {}, "flows": {}, "errors": ["KOSPI: 키움(ka20001) 지수 조회/검증 실패 (Timeout)"]}
+        with self.assertRaises(ValueError):
+            self._run_live_wired_runner(
+                positions=[{"stock_code": "BAD", "quantity": 0, "current_price": -5}],
+                snapshot=bad_snap,
+            )
         self.assertEqual(self.client.bucket("test-bucket").blob("stockbot-state/current.json").generation, init_gen)
+        status_path = self.state_dir / "logs" / "stage_status_20261130_POSTMARKET_1550.json"
+        status_doc = json.loads(status_path.read_text(encoding="utf-8"))
+        self.assertEqual(status_doc["stages"], {"account_sync": "FAILED", "market_quotes": "FAILED", "briefing": "SKIPPED"})
+        self.assertEqual(status_doc["failure_stage"], "ACCOUNT_SYNC_AND_MARKET_QUOTES")
+        self.assertIn("QUOTE:KOSPI", status_doc["missing_markets"])
+        self.assertFalse(status_doc["postmarket_1550_synced"])
 
     def test_19_stage_abc_scenario_5_gcs_commit_failure_leaves_no_receipt_or_email(self):
-        """19. Scenario 5: GCS commit failure in Stage A aborts cleanly without sending email or creating receipt."""
+        """19. Scenario 5b: GCS commit failure in Stage A aborts cleanly without sending email or creating receipt."""
         with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
             runner0 = self._new_briefing_runner()
             self._seed_intraday_1335_bundle(runner0)
@@ -873,22 +908,128 @@ class TestVerificationGatesA_B_C(unittest.TestCase):
                 send_mock.assert_not_called()
                 self.assertFalse(runner.state_adapter.has_dispatch_receipt(runner.run_id))
 
-    def test_20_stage_abc_scenario_6_briefing_send_failure_and_resume_recovery(self):
-        """20. Scenario 6: Stage C email send failure keeps GCS bundle and resumes via _SM_RESUME on retry."""
+    def test_19b_stage_abc_scenario_5_partial_index_missing_holds_briefing_keeps_account(self):
+        """19b. Scenario 5: Partial index omission (KOSDAQ missing) preserves Stage A account bundle and holds briefing."""
         with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
             runner0 = self._new_briefing_runner()
             self._seed_intraday_1335_bundle(runner0)
-        with self.assertRaises(RuntimeError):
-            self._run_live_wired_runner(positions=self._valid_positions(), snapshot=self._valid_snapshot(), send_ok=False)
+        partial_snap = self._valid_snapshot()
+        partial_snap["quotes"].pop("KOSDAQ")
+        partial_snap["errors"].append("KOSDAQ: 키움(ka20001) 지수 조회/검증 실패 (ValueError)")
+        runner, res = self._run_live_wired_runner(positions=self._valid_positions(), snapshot=partial_snap)
+        self.assertEqual(res["status"], "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED")
+        self.assertIn("QUOTE:KOSDAQ", res["missing_markets"])
+        self.assertNotIn("QUOTE:KOSPI", res["missing_markets"])
+        self.assertFalse(runner.state_adapter.has_dispatch_receipt(runner.run_id))
+        cur_meta = json.loads(self.client.bucket("test-bucket").blob("stockbot-state/current.json")._data.decode("utf-8"))
+        self.assertEqual(cur_meta["run_id"], "20261130_POSTMARKET_1550_ACCOUNT_SYNC")
 
+    def test_20_stage_abc_scenario_6_dedup_stage_a_and_resume_recovery(self):
+        """20. Scenario 6: Stage A is not duplicated on retry after Stage B failure; Stage C resume/completion prevents duplicate email."""
         with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
-            retry_runner = self._new_briefing_runner()
-            self.assertEqual(retry_runner._detect_state(), "RESUME_PENDING_EMAIL")
-            with patch("src.notifications.gmail_notifier.GmailNotifier.send_email", return_value=True) as send_mock:
-                res_retry = retry_runner.run()
-            self.assertEqual(res_retry["status"], "RESUME_PENDING_EMAIL")
-            send_mock.assert_called_once()
-            self.assertTrue(retry_runner.state_adapter.has_dispatch_receipt(retry_runner.run_id))
+            runner0 = self._new_briefing_runner()
+            self._seed_intraday_1335_bundle(runner0)
+
+        sync_calls = {"count": 0}
+        email_calls = {"count": 0}
+        bad_snap = {"quotes": {}, "flows": {}, "errors": ["KOSPI: 키움(ka20001) 지수 조회/검증 실패 (Timeout)"]}
+        good_snap = self._valid_snapshot()
+
+        def count_sync():
+            sync_calls["count"] += 1
+            return self._valid_positions()
+
+        def run_attempt(snapshot, send_ok=True):
+            with ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False))
+                runner = self._new_briefing_runner()
+                stack.enter_context(patch("src.api.kiwoom_api.KiwoomAPIClient", return_value=MagicMock()))
+                pm_cls = stack.enter_context(patch("src.engine.portfolio_manager.PortfolioManager"))
+                pm_cls.return_value.sync_portfolio_from_kiwoom.side_effect = count_sync
+                col_cls = stack.enter_context(patch("src.notifications.market_briefing_data.MarketBriefingCollector"))
+                col_cls.return_value.collect.return_value = snapshot
+                dart_cls = stack.enter_context(patch("src.api.dart_api.DartAPIClient"))
+                dart_cls.return_value.get_recent_disclosures_briefing.return_value = []
+
+                def send_side_effect(*_args, **_kwargs):
+                    if not send_ok:
+                        raise RuntimeError("SMTP_DOWN")
+                    email_calls["count"] += 1
+                    return True
+
+                stack.enter_context(patch("src.notifications.gmail_notifier.GmailNotifier.send_email", side_effect=send_side_effect))
+                return runner, runner.run()
+
+        # Attempt 1: Stage A OK, Stage B FAIL -> commits Stage A once
+        r1, res1 = run_attempt(bad_snap)
+        self.assertEqual(res1["status"], "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED")
+        self.assertEqual(sync_calls["count"], 1)
+        gen_after_a = self.client.bucket("test-bucket").blob("stockbot-state/current.json").generation
+
+        # Attempt 2: Retry while Stage B still fails -> reuses Stage A bundle (no duplicate sync or GCS Stage A write)
+        r2, res2 = run_attempt(bad_snap)
+        self.assertEqual(res2["status"], "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED")
+        self.assertTrue(res2["account_sync_reused"])
+        self.assertEqual(sync_calls["count"], 1)
+        self.assertEqual(self.client.bucket("test-bucket").blob("stockbot-state/current.json").generation, gen_after_a)
+        self.assertEqual(email_calls["count"], 0)
+
+        # Attempt 3: Stage B recovers, Stage C SMTP fails after Stage C commit -> sync still 1
+        with self.assertRaises(RuntimeError):
+            run_attempt(good_snap, send_ok=False)
+        self.assertEqual(sync_calls["count"], 1)
+        self.assertEqual(email_calls["count"], 0)
+
+        # Attempt 4: Resume email-only (_SM_RESUME) -> sends email once & creates receipt
+        r4, res4 = run_attempt(good_snap, send_ok=True)
+        self.assertEqual(res4["status"], "RESUME_PENDING_EMAIL")
+        self.assertEqual(sync_calls["count"], 1)
+        self.assertEqual(email_calls["count"], 1)
+        self.assertTrue(r4.state_adapter.has_dispatch_receipt(r4.run_id))
+
+        # Attempt 5: Re-run after completion -> ALREADY_COMPLETED (zero duplicate sync, zero duplicate email)
+        r5, res5 = run_attempt(good_snap, send_ok=True)
+        self.assertEqual(res5["status"], _SM_ALREADY_COMPLETED)
+        self.assertEqual(sync_calls["count"], 1)
+        self.assertEqual(email_calls["count"], 1)
+
+    def test_22_scenario_8_no_kis_creds_market_fail_logs_kiwoom_error_only(self):
+        """22. Scenario 8: Without KIS credentials, Kiwoom market failure saves Stage A and records only Kiwoom errors (zero KIS mentions)."""
+        from src.notifications.market_briefing_data import MarketBriefingCollector
+
+        clean_env = {k: v for k, v in os.environ.items() if "KIS" not in k.upper()}
+        clean_env["STOCKBOT_REPORT_PROFILE"] = "MARKET_BRIEFING"
+        with patch.dict(os.environ, clean_env, clear=True):
+            runner0 = self._new_briefing_runner()
+            self._seed_intraday_1335_bundle(runner0)
+
+            kiwoom_mock = MagicMock()
+            kiwoom_mock.access_token = "LIVE_MOCK_KW"
+            http = MagicMock()
+            kw_err = MagicMock()
+            kw_err.status_code = 200
+            kw_err.headers = {"cont-yn": "N"}
+            kw_err.json.return_value = {"return_code": "1"}
+            http.post.return_value = kw_err
+
+            with ExitStack() as stack:
+                stack.enter_context(patch("time.sleep", return_value=None))
+                stack.enter_context(patch("src.api.kiwoom_api.KiwoomAPIClient", return_value=kiwoom_mock))
+                pm_cls = stack.enter_context(patch("src.engine.portfolio_manager.PortfolioManager"))
+                pm_cls.return_value.sync_portfolio_from_kiwoom.return_value = self._valid_positions()
+                col = MarketBriefingCollector(kiwoom_mock, session=http, clock=lambda: datetime.fromisoformat("2026-11-30T15:50:15+09:00"))
+                stack.enter_context(patch("src.notifications.market_briefing_data.MarketBriefingCollector", return_value=col))
+                runner = self._new_briefing_runner()
+                with self.assertLogs("stock_system", level="WARNING") as cm_logs:
+                    res = runner.run()
+
+        self.assertEqual(res["status"], "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED")
+        self.assertIn("QUOTE:KOSPI", res["missing_markets"])
+        self.assertTrue(any("ka20001" in err or "키움" in err for err in res["provider_errors"]))
+        status_text = (self.state_dir / "logs" / "stage_status_20261130_POSTMARKET_1550.json").read_text(encoding="utf-8")
+        combined = status_text + "\n" + "\n".join(cm_logs.output)
+        for forbidden in ("KIS", "koreainvestment", "KIS_CREDENTIALS", "KIS_AUTH"):
+            self.assertNotIn(forbidden, combined)
 
     def test_21_m30_job_entry_and_briefing_session_resolution(self):
         """21. m30_job_entry handles /app/m30 vs /app fallback safely, and --session maps briefing run IDs."""

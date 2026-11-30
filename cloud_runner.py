@@ -152,7 +152,11 @@ def _validate_report_payload(payload: Any, run_id: str) -> None:
         )
 
 
-def validate_live_account_positions(positions: Any) -> List[Dict[str, Any]]:
+def validate_live_account_positions(
+    positions: Any,
+    *,
+    require_avg_buy_price: bool = False,
+) -> List[Dict[str, Any]]:
     """Fail-Closed validation of live account positions before GCS state commit."""
     if not isinstance(positions, list) or not positions:
         raise ValueError("INVALID_LIVE_ACCOUNT_POSITIONS: empty or non-list positions")
@@ -167,7 +171,10 @@ def validate_live_account_positions(positions: Any) -> List[Dict[str, Any]]:
         if code in seen:
             raise ValueError(f"INVALID_LIVE_ACCOUNT_POSITIONS: duplicate stock_code {code!r}")
         seen.add(code)
-        for field in ("quantity", "current_price"):
+        required_fields = ("quantity", "current_price", "avg_buy_price") if (
+            require_avg_buy_price or "avg_buy_price" in item
+        ) else ("quantity", "current_price")
+        for field in required_fields:
             raw = item.get(field)
             if isinstance(raw, bool):
                 raise ValueError(f"INVALID_LIVE_ACCOUNT_POSITIONS: invalid {field} for {code}")
@@ -186,16 +193,16 @@ def validate_live_account_positions(positions: Any) -> List[Dict[str, Any]]:
 
 
 def _summarize_missing_market_data(snapshot: Any) -> tuple[List[str], List[str]]:
-    """Extract secret-free missing market tags and provider errors from a briefing snapshot."""
+    """Extract secret-free missing market tags and Kiwoom errors from a briefing snapshot."""
     if not isinstance(snapshot, dict):
         return ["SNAPSHOT_MISSING"], []
     missing: List[str] = []
     quotes = snapshot.get("quotes") or {}
-    for market in ("KOSPI", "KOSDAQ", "KOSPI200", "KOSPI200_FUTURES"):
+    for market in ("KOSPI", "KOSDAQ", "KOSPI200"):
         if (quotes.get(market) or {}).get("status") != "AVAILABLE":
             missing.append(f"QUOTE:{market}")
     flows = snapshot.get("flows") or {}
-    for market in ("KOSPI", "KOSDAQ", "KOSPI200_FUTURES"):
+    for market in ("KOSPI", "KOSDAQ"):
         if (flows.get(market) or {}).get("status") != "AVAILABLE":
             missing.append(f"FLOW:{market}")
     errors = [str(err)[:160] for err in (snapshot.get("errors") or [])]
@@ -463,6 +470,8 @@ class CloudRunner:
         market_collect_fn: Any,
         market_validate_fn: Any,
         briefing_build_fn: Any,
+        current_manifest: Optional[Dict[str, Any]] = None,
+        require_avg_buy_price: bool = False,
     ) -> Dict[str, Any]:
         """Execute decoupled A (account sync), B (market quotes), and C (briefing) stages.
 
@@ -471,46 +480,104 @@ class CloudRunner:
         Invalid or empty account positions fail closed before any GCS commit.
         """
         postmarket_synced = self.report_mode == "POSTMARKET"
+        holdings_file = self.state_dir / "config" / "portfolio_holdings.json"
+        stage_a_run_id = f"{self.run_id}_ACCOUNT_SYNC"
+        already_synced_stage_a = (
+            not self.force
+            and isinstance(current_manifest, dict)
+            and current_manifest.get("run_id") == stage_a_run_id
+            and (current_manifest.get("metadata") or {}).get("account_sync_status") == "SUCCESS"
+            and holdings_file.exists()
+        )
+        account_sync_reused = False
 
         # Stage A: Live account sync & fail-closed validation -> GCS bundle commit
         try:
-            raw_positions = account_sync_fn(db)
-            positions = validate_live_account_positions(raw_positions)
-            self.state_adapter._validate_sqlite_integrity()
-            account_bundle_path, _ = self.state_adapter.create_and_upload_bundle(
-                run_id=f"{self.run_id}_ACCOUNT_SYNC",
-                expected_generation=current_generation,
-                metadata={
-                    "report_mode": self.report_mode,
-                    "dispatch_id": self.dispatch_id,
-                    "account_sync_status": "SUCCESS",
-                    "market_quotes_status": "PENDING",
-                    "briefing_status": "PENDING",
-                    "held_count": len(positions),
-                    "postmarket_1550_synced": postmarket_synced,
-                },
-            )
-            pointer_blob = (
-                self.state_adapter._get_storage_client()
-                .bucket(self.state_adapter.bucket_name)
-                .blob(f"{self.state_adapter.prefix}/current.json")
-            )
-            pointer_blob.reload()
-            account_gen = pointer_blob.generation
+            if already_synced_stage_a:
+                cached_positions = json.loads(holdings_file.read_text(encoding="utf-8"))
+                positions = validate_live_account_positions(
+                    cached_positions,
+                    require_avg_buy_price=require_avg_buy_price,
+                )
+                account_gen = current_generation
+                account_bundle_path = str(
+                    (current_manifest.get("metadata") or {}).get("account_sync_bundle_path")
+                    or stage_a_run_id
+                )
+                account_sync_reused = True
+                logger.info(
+                    "[CloudRunner] Reusing already-committed Stage A account sync run_id=%s held=%s",
+                    stage_a_run_id,
+                    len(positions),
+                )
+            else:
+                raw_positions = account_sync_fn(db)
+                positions = validate_live_account_positions(
+                    raw_positions,
+                    require_avg_buy_price=require_avg_buy_price,
+                )
+                holdings_file.parent.mkdir(parents=True, exist_ok=True)
+                holdings_file.write_text(
+                    json.dumps(positions, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                self.state_adapter._validate_sqlite_integrity()
+                synced_at_kst = get_current_kst_time().strftime("%Y-%m-%d %H:%M:%S")
+                account_bundle_path, _ = self.state_adapter.create_and_upload_bundle(
+                    run_id=stage_a_run_id,
+                    expected_generation=current_generation,
+                    metadata={
+                        "report_mode": self.report_mode,
+                        "dispatch_id": self.dispatch_id,
+                        "account_sync_status": "SUCCESS",
+                        "account_synced_at_kst": synced_at_kst,
+                        "market_quotes_status": "PENDING",
+                        "briefing_status": "PENDING",
+                        "held_count": len(positions),
+                        "postmarket_1550_synced": postmarket_synced,
+                    },
+                )
+                pointer_blob = (
+                    self.state_adapter._get_storage_client()
+                    .bucket(self.state_adapter.bucket_name)
+                    .blob(f"{self.state_adapter.prefix}/current.json")
+                )
+                pointer_blob.reload()
+                account_gen = pointer_blob.generation
         except Exception as exc:
+            # Stage A failed -> never commit account bundle to GCS; still evaluate Stage B independently for observability.
+            market_status = "FAILED"
+            market_err: Optional[str] = None
+            missing_markets: List[str] = []
+            provider_errors: List[str] = []
+            probe_snapshot = None
+            try:
+                probe_snapshot = market_collect_fn()
+                market_validate_fn(probe_snapshot)
+                market_status = "SUCCESS"
+            except Exception as m_exc:
+                market_err = str(m_exc)[:240]
+                missing_markets, provider_errors = _summarize_missing_market_data(probe_snapshot)
+
             self._write_stage_status({
                 "stages": {
                     "account_sync": "FAILED",
-                    "market_quotes": "SKIPPED",
+                    "market_quotes": market_status,
                     "briefing": "SKIPPED",
                 },
                 "account_sync_bundle_path": None,
                 "postmarket_1550_synced": False,
-                "failure_stage": "ACCOUNT_SYNC",
+                "failure_stage": (
+                    "ACCOUNT_SYNC_AND_MARKET_QUOTES"
+                    if market_status == "FAILED"
+                    else "ACCOUNT_SYNC"
+                ),
                 "error_code": type(exc).__name__,
                 "error_detail": str(exc)[:240],
-                "missing_markets": [],
-                "provider_errors": [],
+                "account_error": str(exc)[:240],
+                "market_error": market_err,
+                "missing_markets": missing_markets,
+                "provider_errors": provider_errors,
             })
             raise
 
@@ -534,6 +601,7 @@ class CloudRunner:
                     "market_quotes": "FAILED",
                     "briefing": "SKIPPED",
                 },
+                "account_sync_reused": account_sync_reused,
                 "account_sync_bundle_path": account_bundle_path,
                 "postmarket_1550_synced": postmarket_synced,
                 "failure_stage": "MARKET_QUOTES",
@@ -546,6 +614,7 @@ class CloudRunner:
                 "status": "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED",
                 "run_id": self.run_id,
                 "dispatch_id": self.dispatch_id,
+                "account_sync_reused": account_sync_reused,
                 "account_sync_bundle_path": account_bundle_path,
                 "postmarket_1550_synced": postmarket_synced,
                 "failure_stage": "MARKET_QUOTES",
@@ -675,6 +744,7 @@ class CloudRunner:
 
     def _run_market_briefing_decoupled(
         self,
+        manifest: Optional[Dict[str, Any]],
         current_generation: Optional[int],
         db: DatabaseManager,
     ) -> Dict[str, Any]:
@@ -776,6 +846,8 @@ class CloudRunner:
             market_collect_fn=market_collect_fn,
             market_validate_fn=assert_dispatchable,
             briefing_build_fn=briefing_build_fn,
+            current_manifest=manifest,
+            require_avg_buy_price=True,
         )
 
     def _run_fresh(
@@ -807,7 +879,7 @@ class CloudRunner:
         from src.notifications.market_briefing_data import enabled as briefing_enabled
 
         if briefing_enabled() and self.report_mode in ("INTRADAY", "POSTMARKET"):
-            return self._run_market_briefing_decoupled(current_generation, db)
+            return self._run_market_briefing_decoupled(manifest, current_generation, db)
 
         from main import run_post_market_analysis
 
@@ -1081,6 +1153,7 @@ def main():
         print(f"CloudRunner Result: {res.get('status')}")
         if res.get("status") in (
             "SUCCESS",
+            "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED",
             _SM_ALREADY_COMPLETED,
             _SM_RESUME,
             "SKIPPED_NO_NEW_30M_BAR",
