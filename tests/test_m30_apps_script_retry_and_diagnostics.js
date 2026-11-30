@@ -1,0 +1,223 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(
+  path.join(__dirname, '../apps_script/paper_game/UnifiedWatchlists30.js'),
+  'utf8'
+);
+
+function makeSheet(name, initialRows = []) {
+  const rows = initialRows.map(r => r.slice());
+  return {
+    _name: name,
+    _rows: rows,
+    getName: () => name,
+    getLastRow: () => rows.length,
+    getRange(r, c, numRows = 1, numCols = 1) {
+      if (typeof r === 'string') {
+        const m = r.match(/^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/);
+        const colNum = s => s.split('').reduce((a, ch) => a * 26 + ch.charCodeAt(0) - 64, 0);
+        const r1 = Number(m[2]), c1 = colNum(m[1]);
+        const r2 = m[4] ? Number(m[4]) : r1, c2 = m[3] ? colNum(m[3]) : c1;
+        r = r1; c = c1; numRows = r2 - r1 + 1; numCols = c2 - c1 + 1;
+      }
+      return {
+        getValue() {
+          const row = rows[r - 1] || [];
+          return row[c - 1] ?? '';
+        },
+        getValues() {
+          const out = [];
+          for (let i = 0; i < numRows; i++) {
+            const row = rows[r - 1 + i] || [];
+            const slice = [];
+            for (let j = 0; j < numCols; j++) slice.push(row[c - 1 + j] ?? '');
+            out.push(slice);
+          }
+          return out;
+        },
+        getDisplayValues() {
+          return this.getValues().map(row => row.map(v => String(v ?? '')));
+        },
+        setValues(vals) {
+          for (let i = 0; i < vals.length; i++) {
+            const rr = r - 1 + i;
+            while (rows.length <= rr) rows.push([]);
+            for (let j = 0; j < vals[i].length; j++) rows[rr][c - 1 + j] = vals[i][j];
+          }
+        },
+        setValue(val) { this.setValues([[val]]); },
+        clearContent() {
+          for (let i = 0; i < numRows; i++) {
+            const rr = r - 1 + i;
+            if (!rows[rr]) continue;
+            for (let j = 0; j < numCols; j++) rows[rr][c - 1 + j] = '';
+          }
+        },
+        setNumberFormat() {},
+      };
+    },
+    appendRow(arr) { rows.push(arr.slice()); },
+    setFrozenRows() {},
+    hideSheet() {},
+    deleteRows(start, count) { rows.splice(start - 1, count); },
+  };
+}
+
+function buildSandbox(fetchHandler) {
+  const propsStore = {
+    SIGNAL_API_URL: 'https://signal.example.test',
+    SIGNAL_API_TOKEN: 'dummy-token',
+  };
+  const mails = [];
+  const sheets = {
+    UNIFIED_CONTROL: makeSheet('UNIFIED_CONTROL', [
+      ['통합감시 운영 제어', '값'],
+      ['MODE', 'ACTIVE'],
+    ]),
+    MONITOR_CONFIG: makeSheet('MONITOR_CONFIG', [
+      ['Code', 'Mkt', 'Name', 'Qty', 'Avg', 'Cur', 'Stop', 'Status', 'X', 'Use'],
+      ['000490', 'KOSPI', '대동', 10, 10000, 9500, 9000, 'OPEN', '', 'Y'],
+    ]),
+    ETF_WATCHLIST: makeSheet('ETF_WATCHLIST', [
+      ['Use', 'Type', 'Sector', 'Code', 'Name'],
+      ['Y', '국내', '코스피', '069500', 'KODEX 200'],
+      ['Y', '국내', '코스피', '114800', 'KODEX 인버스'],
+    ]),
+    CANDIDATES: makeSheet('CANDIDATES', [
+      ['Use', 'Name', 'Mkt', 'Code', 'X', 'Y', 'Expiry'],
+      ['Y', 'DB손해보험', 'KOSPI', '005830', '', '', '2026-12-31'],
+    ]),
+    UNIFIED_STATE: makeSheet('UNIFIED_STATE', [
+      ['Ticker', 'StateJson', 'UpdatedAt'],
+    ]),
+    UNIFIED_DECISIONS: makeSheet('UNIFIED_DECISIONS', [
+      ['Timestamp', 'Ticker', 'Sources', 'Stage', 'SendAllowed', 'Price', 'Reasons', 'Engine', 'EventKeys'],
+    ]),
+    ALERT_LOG: makeSheet('ALERT_LOG', [
+      ['Time', 'Ticker', 'Name', 'Event', 'Stage', 'Price', 'Pct', 'Stop', 'X', 'Y', 'Meta'],
+    ]),
+    ETF_DATA: makeSheet('ETF_DATA', [
+      ['Code', 'Name'],
+    ]),
+  };
+  const book = {
+    getSheetByName: name => sheets[name] || null,
+    insertSheet: name => (sheets[name] = makeSheet(name)),
+  };
+
+  const sandbox = {
+    Date, Math, Number, JSON, Set, Map, String, Array, Object, Error, console, Logger: { log() {} },
+    Utilities: {
+      sleep() {},
+      formatDate(date, zone, pattern) {
+        const stamp = new Date(date.getTime() + 9 * 3600000).toISOString();
+        if (pattern === 'HH:mm') return stamp.slice(11, 16);
+        return pattern === 'yyyy-MM-dd' ? stamp.slice(0, 10) : stamp.slice(0, 19).replace('T', ' ');
+      },
+    },
+    LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) },
+    PropertiesService: {
+      getScriptProperties: () => ({
+        getProperty: k => (k in propsStore ? propsStore[k] : null),
+        setProperty: (k, v) => { propsStore[k] = String(v); },
+        deleteProperty: k => { delete propsStore[k]; },
+      }),
+    },
+    SpreadsheetApp: { openById: () => book },
+    MailApp: { sendEmail: msg => mails.push(msg) },
+    UrlFetchApp: {
+      fetchAll: reqs => reqs.map(r => fetchHandler(r)),
+      fetch: req => fetchHandler(req),
+    },
+    hmIsMarketWindow_: () => true,
+    hmAlertRecipient_: () => 'test@example.com',
+    m30Book_: () => {},
+    m30SafeMaintenance_: () => {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source, sandbox, { filename: 'UnifiedWatchlists30.js' });
+  return { sandbox, propsStore, mails, sheets };
+}
+
+function okResult(ticker) {
+  return {
+    ok: true,
+    engine_version: 'three-lists-v3-m30',
+    stage: 'WATCH',
+    send_allowed: false,
+    events: [],
+    jev_gate: { status: 'JEV_GATE_DISABLED', decision: 'NOT_EVALUATED' },
+    reasons: [],
+    live_price: 10000,
+    live_change_pct: 0.01,
+    live_price_source: 'KIWOOM_KA10001',
+    technical: { basis: 'COMPLETED_DAILY', as_of: '2026-11-27 15:30:00', vwap9: 9500, regime: 'NEUTRAL', stage: 'WATCH' },
+    daily_obv_wma9_gate: { session_date: '2026-11-30', as_of: '2026-11-27 15:30:00', expected_as_of: '2026-11-27 15:30:00', valid: true, qualified: true, obv: 100, wma9: 90 },
+    m30: {},
+    ticker,
+  };
+}
+
+// 1. Non-retryable HTTP 500 (INTERNAL_NameError) is NOT retried in same slot,
+//    does NOT pollute scan.retry, and includes diagnostic summary in alert email.
+{
+  const callsByTicker = {};
+  const { sandbox, propsStore, mails } = buildSandbox(req => {
+    const body = JSON.parse(req.payload);
+    const results = body.items.map(it => {
+      callsByTicker[it.ticker] = (callsByTicker[it.ticker] || 0) + 1;
+      if (it.ticker === '000490') {
+        return { ticker: it.ticker, status: 500, error: 'INTERNAL_NameError', retryable: false };
+      }
+      return { ticker: it.ticker, status: 200, result: okResult(it.ticker) };
+    });
+    return {
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({ ok: true, engine_version: 'three-lists-v3-m30', results }),
+    };
+  });
+
+  const res = sandbox.umTick5mM30(new Date('2026-11-30T10:05:00+09:00'));
+  assert.equal(res.status, 'PARTIAL');
+  assert.equal(res.errors, 1);
+  assert.equal(callsByTicker['000490'], 1, 'non-retryable 500 must NOT be retried in same slot');
+  const checkpoint = JSON.parse(propsStore.UM2_P0_SCAN_ACTIVE);
+  assert.equal(checkpoint.retry.length, 0, 'non-retryable 500 must NOT flood scan.retry queue');
+  assert.equal(mails.length, 1);
+  assert.ok(mails[0].body.includes('API 확인 실패 1개 종목'));
+  assert.ok(mails[0].body.includes('INTERNAL_NameError:1'));
+  assert.ok(mails[0].body.includes('000490'));
+}
+
+// 2. Transient HTTP 503 (retryable: true) IS retried once in same slot and recovers cleanly.
+{
+  const callsByTicker = {};
+  const { sandbox, propsStore, mails } = buildSandbox(req => {
+    const body = JSON.parse(req.payload);
+    const results = body.items.map(it => {
+      callsByTicker[it.ticker] = (callsByTicker[it.ticker] || 0) + 1;
+      if (it.ticker === '114800' && callsByTicker[it.ticker] === 1) {
+        return { ticker: it.ticker, status: 503, error: 'TIMEOUT', retryable: true };
+      }
+      return { ticker: it.ticker, status: 200, result: okResult(it.ticker) };
+    });
+    return {
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({ ok: true, engine_version: 'three-lists-v3-m30', results }),
+    };
+  });
+
+  const res = sandbox.umTick5mM30(new Date('2026-11-30T10:10:00+09:00'));
+  assert.equal(res.status, 'OK');
+  assert.equal(res.errors, 0);
+  assert.equal(callsByTicker['114800'], 2, 'retryable 503 should recover on same-slot 1x retry');
+  const checkpoint = JSON.parse(propsStore.UM2_P0_SCAN_ACTIVE);
+  assert.equal(checkpoint.retry.length, 0);
+  assert.equal(mails.length, 0);
+}
+
+console.log('PASS: Apps Script skips non-retryable 500 retries, recovers transient 503, and includes failure diagnostics.');

@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from email.utils import parsedate_to_datetime
+import errno
 from html import escape
 import os
 import re
@@ -90,12 +91,60 @@ class SignalServiceError(RuntimeError):
 import threading
 
 _KIWOOM_SESSION_LOCAL = threading.local()
+_KIWOOM_CALL_LOCK = threading.Lock()
+_KIWOOM_LAST_CALL_AT = 0.0
+_DEFAULT_KIWOOM_MIN_INTERVAL = 0.34  # Enforce <= 3 Kiwoom requests/sec per process.
+
+
+def _classify_transport_error(exc: BaseException) -> str:
+    """Classify transport/socket errors without exposing headers or credentials."""
+    queue: List[BaseException] = [exc]
+    visited: set[int] = set()
+    port_errnos = {
+        errno.EADDRNOTAVAIL,
+        getattr(errno, "WSAEADDRNOTAVAIL", errno.EADDRNOTAVAIL),
+        errno.ENOBUFS,
+    }
+    saw_timeout = False
+    saw_connection = False
+    while queue:
+        cur = queue.pop(0)
+        if id(cur) in visited:
+            continue
+        visited.add(id(cur))
+        err_no = getattr(cur, "errno", None)
+        msg = str(cur).lower()
+        if err_no in port_errnos or any(
+            token in msg
+            for token in (
+                "cannot assign requested address",
+                "eaddrnotavail",
+                "port exhaustion",
+                "no buffer space available",
+            )
+        ):
+            return "NAT_PORT_EXHAUSTION"
+        if isinstance(cur, requests.exceptions.Timeout) or "timed out" in msg:
+            saw_timeout = True
+        elif isinstance(cur, (requests.exceptions.ConnectionError, OSError)):
+            saw_connection = True
+        for nxt in (getattr(cur, "__cause__", None), getattr(cur, "__context__", None)):
+            if isinstance(nxt, BaseException):
+                queue.append(nxt)
+        for arg in getattr(cur, "args", ()) or ():
+            if isinstance(arg, BaseException):
+                queue.append(arg)
+    if saw_timeout:
+        return "TIMEOUT"
+    if saw_connection:
+        return "CONNECTION_ERROR"
+    return f"TRANSPORT_{type(exc).__name__}"
 
 
 class RetryingKiwoomSession:
-    """requests.Session wrapper with small 429 backoff for Kiwoom calls."""
+    """requests.Session wrapper with 3 req/s pacing and bounded transient retries."""
 
-    def __init__(self, max_attempts: int = 5):
+    def __init__(self, max_attempts: int = 5, min_interval: float | None = None):
         if getattr(requests.Session, "__module__", "") != "requests.sessions":
             self._session = requests.Session()
         else:
@@ -105,7 +154,27 @@ class RetryingKiwoomSession:
                 _KIWOOM_SESSION_LOCAL.session = session
             self._session = session
         self.max_attempts = max(1, int(max_attempts))
+        self.min_interval = (
+            _DEFAULT_KIWOOM_MIN_INTERVAL
+            if min_interval is None
+            else max(0.0, float(min_interval))
+        )
         self.retry_count = 0
+        self.last_error_kind: str | None = None
+        self.last_status_code: int | None = None
+
+    def _pace(self) -> None:
+        if self.min_interval <= 0:
+            return
+        global _KIWOOM_LAST_CALL_AT
+        with _KIWOOM_CALL_LOCK:
+            now = time.monotonic()
+            if _KIWOOM_LAST_CALL_AT > 0:
+                wait = (_KIWOOM_LAST_CALL_AT + self.min_interval) - now
+                if wait > 0:
+                    time.sleep(wait)
+                    now = time.monotonic()
+            _KIWOOM_LAST_CALL_AT = now
 
     @staticmethod
     def _retry_after(response: requests.Response, attempt: int) -> float:
@@ -120,13 +189,34 @@ class RetryingKiwoomSession:
     def post(self, *args: Any, **kwargs: Any) -> requests.Response:
         last: requests.Response | None = None
         for attempt in range(1, self.max_attempts + 1):
-            last = self._session.post(*args, **kwargs)
-            if last.status_code != 429:
-                return last
-            if attempt >= self.max_attempts:
-                return last
-            self.retry_count += 1
-            time.sleep(self._retry_after(last, attempt))
+            self._pace()
+            try:
+                last = self._session.post(*args, **kwargs)
+            except (requests.RequestException, OSError) as exc:
+                self.last_error_kind = _classify_transport_error(exc)
+                self.last_status_code = None
+                if attempt >= self.max_attempts:
+                    raise SignalServiceError(f"KIWOOM_{self.last_error_kind}") from exc
+                self.retry_count += 1
+                time.sleep(float(min(0.5 * (2 ** max(0, attempt - 1)), 4.0)))
+                continue
+            self.last_status_code = last.status_code
+            if last.status_code == 429:
+                self.last_error_kind = "HTTP_429"
+                if attempt >= self.max_attempts:
+                    return last
+                self.retry_count += 1
+                time.sleep(self._retry_after(last, attempt))
+                continue
+            if 500 <= last.status_code < 600:
+                self.last_error_kind = f"HTTP_{last.status_code}"
+                if attempt >= self.max_attempts:
+                    return last
+                self.retry_count += 1
+                time.sleep(float(min(0.5 * (2 ** max(0, attempt - 1)), 4.0)))
+                continue
+            self.last_error_kind = None
+            return last
         assert last is not None
         return last
 
@@ -717,23 +807,65 @@ def _fetch_kiwoom_quote(
     token: str,
     ticker: str,
 ) -> Dict[str, Any]:
-    response = session.post(
-        f"{KIWOOM_BASE_URL}/api/dostk/stkinfo",
-        headers={
-            "Content-Type": "application/json;charset=UTF-8",
-            "authorization": f"Bearer {token}",
-            "api-id": "ka10001",
-        },
-        json={"stk_cd": ticker},
-        timeout=10,
-    )
+    started = time.monotonic()
+    try:
+        response = session.post(
+            f"{KIWOOM_BASE_URL}/api/dostk/stkinfo",
+            headers={
+                "Content-Type": "application/json;charset=UTF-8",
+                "authorization": f"Bearer {token}",
+                "api-id": "ka10001",
+            },
+            json={"stk_cd": ticker},
+            timeout=10,
+        )
+    except (requests.RequestException, SignalServiceError, OSError) as exc:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        kind = str(exc) if isinstance(exc, SignalServiceError) else f"KIWOOM_{_classify_transport_error(exc)}"
+        app.logger.warning(
+            "kiwoom call failed ticker=%s api_id=ka10001 error=%s elapsed_ms=%d retries=%d",
+            ticker,
+            kind,
+            elapsed_ms,
+            getattr(session, "retry_count", 0),
+        )
+        return {"available": False, "reason": kind}
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
     if response.status_code != 200:
+        app.logger.warning(
+            "kiwoom non-200 ticker=%s api_id=ka10001 status=%d elapsed_ms=%d retries=%d",
+            ticker,
+            response.status_code,
+            elapsed_ms,
+            getattr(session, "retry_count", 0),
+        )
         return {"available": False, "reason": f"KA10001_HTTP_{response.status_code}"}
-    payload = response.json()
+    try:
+        payload = response.json()
+    except ValueError:
+        app.logger.warning(
+            "kiwoom invalid json ticker=%s api_id=ka10001 status=200 elapsed_ms=%d",
+            ticker,
+            elapsed_ms,
+        )
+        return {"available": False, "reason": "KA10001_INVALID_JSON"}
     if not isinstance(payload, dict) or str(payload.get("return_code", "0")) not in ("0", "None"):
+        rc = payload.get("return_code") if isinstance(payload, dict) else None
+        app.logger.warning(
+            "kiwoom business error ticker=%s api_id=ka10001 return_code=%s elapsed_ms=%d",
+            ticker,
+            rc,
+            elapsed_ms,
+        )
         return {"available": False, "reason": "KA10001_BUSINESS_ERROR"}
     current = _parse_kiwoom_price(payload.get("cur_prc"))
     if current is None:
+        app.logger.warning(
+            "kiwoom missing price ticker=%s api_id=ka10001 elapsed_ms=%d",
+            ticker,
+            elapsed_ms,
+        )
         return {"available": False, "reason": "KA10001_CURRENT_PRICE_MISSING"}
     change_pct_raw = _parse_kiwoom_signed_number(payload.get("flu_rt"))
     change_amount = _parse_kiwoom_signed_number(payload.get("pred_pre"))
@@ -760,25 +892,62 @@ def _fetch_kiwoom_minute_bars(
     limit: int = 10,
     base_date: date | None = None,
 ) -> Dict[str, Any]:
-    response = session.post(
-        f"{KIWOOM_BASE_URL}/api/dostk/chart",
-        headers={
-            "Content-Type": "application/json;charset=UTF-8",
-            "authorization": f"Bearer {token}",
-            "api-id": "ka10080",
-        },
-        json={
-            "stk_cd": ticker,
-            "tic_scope": "1",
-            "upd_stkpc_tp": "1",
-            "base_dt": (base_date or date.today()).strftime("%Y%m%d"),
-        },
-        timeout=10,
-    )
+    started = time.monotonic()
+    try:
+        response = session.post(
+            f"{KIWOOM_BASE_URL}/api/dostk/chart",
+            headers={
+                "Content-Type": "application/json;charset=UTF-8",
+                "authorization": f"Bearer {token}",
+                "api-id": "ka10080",
+            },
+            json={
+                "stk_cd": ticker,
+                "tic_scope": "1",
+                "upd_stkpc_tp": "1",
+                "base_dt": (base_date or date.today()).strftime("%Y%m%d"),
+            },
+            timeout=10,
+        )
+    except (requests.RequestException, SignalServiceError, OSError) as exc:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        kind = str(exc) if isinstance(exc, SignalServiceError) else f"KIWOOM_{_classify_transport_error(exc)}"
+        app.logger.warning(
+            "kiwoom call failed ticker=%s api_id=ka10080 error=%s elapsed_ms=%d retries=%d",
+            ticker,
+            kind,
+            elapsed_ms,
+            getattr(session, "retry_count", 0),
+        )
+        return {"available": False, "reason": kind, "bars": []}
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
     if response.status_code != 200:
+        app.logger.warning(
+            "kiwoom non-200 ticker=%s api_id=ka10080 status=%d elapsed_ms=%d retries=%d",
+            ticker,
+            response.status_code,
+            elapsed_ms,
+            getattr(session, "retry_count", 0),
+        )
         return {"available": False, "reason": f"KA10080_HTTP_{response.status_code}", "bars": []}
-    payload = response.json()
+    try:
+        payload = response.json()
+    except ValueError:
+        app.logger.warning(
+            "kiwoom invalid json ticker=%s api_id=ka10080 status=200 elapsed_ms=%d",
+            ticker,
+            elapsed_ms,
+        )
+        return {"available": False, "reason": "KA10080_INVALID_JSON", "bars": []}
     if not isinstance(payload, dict) or str(payload.get("return_code", "0")) not in ("0", "None"):
+        rc = payload.get("return_code") if isinstance(payload, dict) else None
+        app.logger.warning(
+            "kiwoom business error ticker=%s api_id=ka10080 return_code=%s elapsed_ms=%d",
+            ticker,
+            rc,
+            elapsed_ms,
+        )
         return {"available": False, "reason": "KA10080_BUSINESS_ERROR", "bars": []}
 
     raw_rows = payload.get("stk_min_pole_chart_qry") or []
@@ -2128,6 +2297,7 @@ def unified_scan_batch() -> Any:
     from services.unified_scan_m30 import scan
     results = []
     for ticker, row in zip(codes, items):
+        started = time.monotonic()
         try:
             result = scan(row, sys.modules[__name__])
             # The Apps Script consumer requires only these verdict fields.
@@ -2151,11 +2321,37 @@ def unified_scan_batch() -> Any:
                 wire["m30"] = dict(result["m30"])
             results.append({"ticker": ticker, "status": 200, "result": wire})
         except SignalServiceError as exc:
-            app.logger.warning("unified batch ticker rejected ticker=%s reason=%s", ticker, exc)
-            results.append({"ticker": ticker, "status": 503, "error": str(exc)[:120]})
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            reason = str(exc)[:120]
+            retryable = reason not in ("INVALID_TICKER", "UNIFIED_SOURCE_REQUIRED")
+            app.logger.warning(
+                "unified batch ticker rejected ticker=%s status=503 retryable=%s reason=%s elapsed_ms=%d",
+                ticker,
+                retryable,
+                reason,
+                elapsed_ms,
+            )
+            results.append({"ticker": ticker, "status": 503, "error": reason, "retryable": retryable})
+        except (requests.RequestException, OSError) as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            kind = _classify_transport_error(exc)[:120]
+            app.logger.warning(
+                "unified batch transport error ticker=%s status=503 retryable=True reason=%s elapsed_ms=%d",
+                ticker,
+                kind,
+                elapsed_ms,
+            )
+            results.append({"ticker": ticker, "status": 503, "error": kind, "retryable": True})
         except Exception as exc:
-            app.logger.exception("unified batch ticker failed ticker=%s", ticker)
-            results.append({"ticker": ticker, "status": 503, "error": type(exc).__name__})
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            err_code = f"INTERNAL_{type(exc).__name__}"[:120]
+            app.logger.exception(
+                "unified batch internal error ticker=%s status=500 retryable=False error_type=%s elapsed_ms=%d",
+                ticker,
+                type(exc).__name__,
+                elapsed_ms,
+            )
+            results.append({"ticker": ticker, "status": 500, "error": err_code, "retryable": False})
     return jsonify({"ok": True, "engine_version": "three-lists-v3-m30", "results": results}), 200
 
 

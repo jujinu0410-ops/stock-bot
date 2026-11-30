@@ -42,7 +42,10 @@ The phrases "exactly once" and "100%% duplicate-free" must NOT be used.
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -131,6 +134,56 @@ def _validate_report_payload(payload: Any, run_id: str) -> None:
             f"REPORT_PAYLOAD_MISSING_FIELDS: run_id={run_id} missing={missing}. "
             "State commit, Gmail, and receipt creation are forbidden."
         )
+
+
+def validate_live_account_positions(positions: Any) -> List[Dict[str, Any]]:
+    """Fail-Closed validation of live account positions before GCS state commit."""
+    if not isinstance(positions, list) or not positions:
+        raise ValueError("INVALID_LIVE_ACCOUNT_POSITIONS: empty or non-list positions")
+    seen: set[str] = set()
+    validated: List[Dict[str, Any]] = []
+    for item in positions:
+        if not isinstance(item, dict):
+            raise ValueError("INVALID_LIVE_ACCOUNT_POSITIONS: position item must be dict")
+        code = str(item.get("stock_code") or "").strip()
+        if not re.fullmatch(r"\d{6}|Q\d{6}", code):
+            raise ValueError(f"INVALID_LIVE_ACCOUNT_POSITIONS: invalid stock_code {code!r}")
+        if code in seen:
+            raise ValueError(f"INVALID_LIVE_ACCOUNT_POSITIONS: duplicate stock_code {code!r}")
+        seen.add(code)
+        for field in ("quantity", "current_price"):
+            raw = item.get(field)
+            if isinstance(raw, bool):
+                raise ValueError(f"INVALID_LIVE_ACCOUNT_POSITIONS: invalid {field} for {code}")
+            try:
+                num = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"INVALID_LIVE_ACCOUNT_POSITIONS: non-numeric {field} for {code}"
+                ) from exc
+            if not math.isfinite(num) or num <= 0:
+                raise ValueError(
+                    f"INVALID_LIVE_ACCOUNT_POSITIONS: non-positive {field} for {code}"
+                )
+        validated.append(item)
+    return validated
+
+
+def _summarize_missing_market_data(snapshot: Any) -> tuple[List[str], List[str]]:
+    """Extract secret-free missing market tags and provider errors from a briefing snapshot."""
+    if not isinstance(snapshot, dict):
+        return ["SNAPSHOT_MISSING"], []
+    missing: List[str] = []
+    quotes = snapshot.get("quotes") or {}
+    for market in ("KOSPI", "KOSDAQ", "KOSPI200", "KOSPI200_FUTURES"):
+        if (quotes.get(market) or {}).get("status") != "AVAILABLE":
+            missing.append(f"QUOTE:{market}")
+    flows = snapshot.get("flows") or {}
+    for market in ("KOSPI", "KOSDAQ", "KOSPI200_FUTURES"):
+        if (flows.get(market) or {}).get("status") != "AVAILABLE":
+            missing.append(f"FLOW:{market}")
+    errors = [str(err)[:160] for err in (snapshot.get("errors") or [])]
+    return missing, errors
 
 
 class CloudRunner:
@@ -356,6 +409,241 @@ class CloudRunner:
         except Exception as exc:
             logger.exception("[CloudRunner POSTMARKET] Outcome Maintenance failed but report will continue.")
             return {"status": "FAILED", "error": str(exc)}
+
+    def _write_stage_status(self, status_payload: Dict[str, Any]) -> Path:
+        """Persist secret-free stage status JSON for independent Stage A/B/C diagnostics."""
+        logs_dir = self.state_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        path = logs_dir / f"stage_status_{self.run_id}.json"
+        record = {
+            "run_id": self.run_id,
+            "dispatch_id": self.dispatch_id,
+            "report_mode": self.report_mode,
+            "session_code": self.session_code,
+            "timestamp_kst": get_current_kst_time().strftime("%Y-%m-%d %H:%M:%S"),
+            **status_payload,
+        }
+        path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+
+    def run_decoupled_briefing_pipeline(
+        self,
+        *,
+        db: DatabaseManager,
+        current_generation: Optional[int],
+        account_sync_fn: Any,
+        market_collect_fn: Any,
+        market_validate_fn: Any,
+        briefing_build_fn: Any,
+    ) -> Dict[str, Any]:
+        """Execute decoupled A (account sync), B (market quotes), and C (briefing) stages.
+
+        Stage A commits the validated live-account bundle to GCS before market quote
+        validation so a transient quote failure never blocks closing account sync.
+        Invalid or empty account positions fail closed before any GCS commit.
+        """
+        postmarket_synced = self.report_mode == "POSTMARKET"
+
+        # Stage A: Live account sync & fail-closed validation -> GCS bundle commit
+        try:
+            raw_positions = account_sync_fn(db)
+            positions = validate_live_account_positions(raw_positions)
+            self.state_adapter._validate_sqlite_integrity()
+            account_bundle_path, _ = self.state_adapter.create_and_upload_bundle(
+                run_id=f"{self.run_id}_ACCOUNT_SYNC",
+                expected_generation=current_generation,
+                metadata={
+                    "report_mode": self.report_mode,
+                    "dispatch_id": self.dispatch_id,
+                    "account_sync_status": "SUCCESS",
+                    "market_quotes_status": "PENDING",
+                    "briefing_status": "PENDING",
+                    "held_count": len(positions),
+                    "postmarket_1550_synced": postmarket_synced,
+                },
+            )
+            pointer_blob = (
+                self.state_adapter._get_storage_client()
+                .bucket(self.state_adapter.bucket_name)
+                .blob(f"{self.state_adapter.prefix}/current.json")
+            )
+            pointer_blob.reload()
+            account_gen = pointer_blob.generation
+        except Exception as exc:
+            self._write_stage_status({
+                "stages": {
+                    "account_sync": "FAILED",
+                    "market_quotes": "SKIPPED",
+                    "briefing": "SKIPPED",
+                },
+                "account_sync_bundle_path": None,
+                "postmarket_1550_synced": False,
+                "failure_stage": "ACCOUNT_SYNC",
+                "error_code": type(exc).__name__,
+                "error_detail": str(exc)[:240],
+                "missing_markets": [],
+                "provider_errors": [],
+            })
+            raise
+
+        # Stage B: Market quotes collection & validation (isolated from Stage A commit)
+        snapshot = None
+        try:
+            snapshot = market_collect_fn()
+            market_validate_fn(snapshot)
+        except Exception as exc:
+            missing_markets, provider_errors = _summarize_missing_market_data(snapshot)
+            logger.error(
+                "[CloudRunner] Stage B market validation failed run_id=%s error=%s missing=%s provider_errors=%s",
+                self.run_id,
+                str(exc)[:160],
+                missing_markets,
+                provider_errors,
+            )
+            self._write_stage_status({
+                "stages": {
+                    "account_sync": "SUCCESS",
+                    "market_quotes": "FAILED",
+                    "briefing": "SKIPPED",
+                },
+                "account_sync_bundle_path": account_bundle_path,
+                "postmarket_1550_synced": postmarket_synced,
+                "failure_stage": "MARKET_QUOTES",
+                "error_code": str(exc)[:120],
+                "error_detail": str(exc)[:240],
+                "missing_markets": missing_markets,
+                "provider_errors": provider_errors,
+            })
+            return {
+                "status": "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED",
+                "run_id": self.run_id,
+                "dispatch_id": self.dispatch_id,
+                "account_sync_bundle_path": account_bundle_path,
+                "postmarket_1550_synced": postmarket_synced,
+                "failure_stage": "MARKET_QUOTES",
+                "error_code": str(exc)[:120],
+                "missing_markets": missing_markets,
+                "provider_errors": provider_errors,
+            }
+
+        # Stage C: Briefing build, prepared dispatch, final CAS commit, email & receipt
+        try:
+            report_payload = briefing_build_fn(positions, snapshot)
+            _validate_report_payload(report_payload, self.run_id)
+
+            notifier = report_payload["notifier"]
+            subject = report_payload["subject"]
+            html_report = report_payload["html_report"]
+            attachments = report_payload.get("attachments", [])
+            dispatch_tag = report_payload["dispatch_tag"]
+            fingerprint_id = report_payload.get("fingerprint_id")
+            excel_path = report_payload.get("excel_path")
+
+            self.state_adapter.save_prepared_dispatch(
+                run_id=self.run_id,
+                subject=subject,
+                html_content=html_report,
+                report_mode=self.report_mode,
+                xlsx_path=excel_path,
+                extra_meta={
+                    "dispatch_id": self.dispatch_id,
+                    "dispatch_tag": dispatch_tag,
+                    "held_count": len(positions),
+                    "signals_count": 0,
+                },
+            )
+            outcome_maintenance = self._run_postmarket_outcome_maintenance(db)
+            self.state_adapter._validate_sqlite_integrity()
+
+            bundle_path, _ = self.state_adapter.create_and_upload_bundle(
+                run_id=self.run_id,
+                expected_generation=account_gen,
+                metadata={
+                    "report_mode": self.report_mode,
+                    "dispatch_id": self.dispatch_id,
+                    "account_sync_status": "SUCCESS",
+                    "market_quotes_status": "SUCCESS",
+                    "briefing_status": "SUCCESS",
+                    "postmarket_1550_synced": postmarket_synced,
+                    "held_count": len(positions),
+                    "signals_count": 0,
+                    "outcome_maintenance_status": (
+                        outcome_maintenance.get("status")
+                        if outcome_maintenance
+                        else "NOT_APPLICABLE"
+                    ),
+                    "outcomes_evaluated": (
+                        outcome_maintenance.get("outcomes_evaluated", 0)
+                        if outcome_maintenance
+                        else 0
+                    ),
+                },
+            )
+            self._dispatch_email(notifier, subject, html_report, attachments, self.run_id)
+            receipt_path = self._create_receipt(
+                run_id=self.run_id,
+                dispatch_id=self.dispatch_id,
+                notifier=notifier,
+                subject=subject,
+                bundle_path=bundle_path,
+                held_count=len(positions),
+            )
+            db.record_dispatch_success(
+                self.dispatch_id,
+                dispatch_tag,
+                getattr(notifier, "recipient_email", "test@test.com"),
+                subject,
+            )
+            if fingerprint_id:
+                db.record_dispatch_success(
+                    fingerprint_id,
+                    dispatch_tag,
+                    getattr(notifier, "recipient_email", "test@test.com"),
+                    subject,
+                )
+            self._write_stage_status({
+                "stages": {
+                    "account_sync": "SUCCESS",
+                    "market_quotes": "SUCCESS",
+                    "briefing": "SUCCESS",
+                },
+                "account_sync_bundle_path": account_bundle_path,
+                "bundle_path": bundle_path,
+                "receipt_path": receipt_path,
+                "postmarket_1550_synced": postmarket_synced,
+                "failure_stage": None,
+                "error_code": None,
+                "error_detail": None,
+                "missing_markets": [],
+                "provider_errors": [],
+            })
+            return {
+                "status": "SUCCESS",
+                "run_id": self.run_id,
+                "dispatch_id": self.dispatch_id,
+                "account_sync_bundle_path": account_bundle_path,
+                "bundle_path": bundle_path,
+                "receipt_path": receipt_path,
+                "held_count": len(positions),
+                "signals_count": 0,
+            }
+        except Exception as exc:
+            _, provider_errors = _summarize_missing_market_data(snapshot)
+            self._write_stage_status({
+                "stages": {
+                    "account_sync": "SUCCESS",
+                    "market_quotes": "SUCCESS",
+                    "briefing": "FAILED",
+                },
+                "account_sync_bundle_path": account_bundle_path,
+                "postmarket_1550_synced": postmarket_synced,
+                "failure_stage": "BRIEFING_DISPATCH",
+                "error_code": type(exc).__name__,
+                "error_detail": str(exc)[:240],
+                "missing_markets": [],
+                "provider_errors": provider_errors,
+            })
+            raise
 
     def _run_fresh(
         self,
