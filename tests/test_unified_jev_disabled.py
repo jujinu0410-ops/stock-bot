@@ -127,3 +127,61 @@ class UnifiedJevDisabledTests(unittest.TestCase):
         self.payload["stop_price"] = 112
         self.assertIn("STOP_BREACH", [e["key"] for e in self.scan()["events"]])
         self.post.assert_not_called()
+
+    def test_one_atr_06_threshold_preserves_two_bullish_stages(self):
+        # Completed five-day low 103, ATR10 => threshold 109.
+        for stage in ("BUY_SETUP", "BUY_CONFIRMED"):
+            self.official["stage"] = stage
+            for price in (108.8, 108.99, 109.0, 109.5, 112.0):
+                with self.subTest(daily_stage=stage, price=price):
+                    self.service._fetch_kiwoom_quote.return_value["current_price"] = price
+                    result = self.scan()
+                    expected = "WATCH" if price < 109 else stage
+                    self.assertEqual(result["stage"], expected)
+                    self.assertEqual([e["key"] for e in result["events"]], [] if expected == "WATCH" else [stage])
+                    if price < 109:
+                        self.assertIn("BELOW_0_6ATR_SETUP", result["reasons"])
+                    else:
+                        self.assertTrue(result["atr_directional"]["bullish_ready"])
+                    self.post.assert_not_called()
+
+    def test_atr_06_bearish_support_never_suppresses_downside(self):
+        # Previous close 108, ATR10 => negative directional evidence at 102.
+        for stage in ("DOWN_EARLY", "DOWN_CONFIRMED"):
+            self.official["stage"] = stage
+            for price in (102.0, 103.0, 107.0):
+                with self.subTest(daily_stage=stage, price=price):
+                    self.service._fetch_kiwoom_quote.return_value["current_price"] = price
+                    result = self.scan()
+                    self.assertEqual(result["stage"], stage)
+                    self.assertEqual([e["key"] for e in result["events"]], [stage])
+                    self.assertEqual(result["atr_directional"]["bearish_pressure"], price <= 102)
+                    self.assertIn("ATR_DOWN_0_6_SUPPORT" if price <= 102 else
+                                  "ATR_DOWN_0_6_NOT_YET_CONFIRMED", result["reasons"])
+                    self.post.assert_not_called()
+
+    def test_atr_or_anchor_unavailable_keeps_reason_and_invalid_directional(self):
+        with patch.object(m30, "atr_and_anchor", return_value=(None, None, 108.0)):
+            result = self.scan()
+        self.assertEqual(result["stage"], "WATCH")
+        self.assertIn("ATR_OR_ANCHOR_UNAVAILABLE", result["reasons"])
+        self.assertEqual(
+            result["atr_directional"],
+            {"threshold": 0.6, "bullish_ready": False, "bearish_pressure": False, "valid": False},
+        )
+
+    def test_atr_06_coexists_with_stop_notified_breakeven_and_dual_vwap(self):
+        self.payload["stop_price"] = 112
+        self.payload["stop_notified"] = True
+        self.official["vwap26"] = 104
+        minute = self.service._fetch_kiwoom_minute_bars.return_value
+        minute["source"] = "KIWOOM_KA10080"
+        minute["bars"] = [{"time": "20261119133400", "close": 111}]
+        result = self.scan()
+        self.assertTrue(result["atr_directional"]["valid"])
+        self.assertEqual(
+            result["breakeven_observation"],
+            {"price": 111, "as_of": "2026-11-19T13:34:00+09:00"},
+        )
+        self.assertIsNotNone(result["daily_dual_vwap"])
+        self.assertNotIn("STOP_BREACH", [e["key"] for e in result["events"]])
