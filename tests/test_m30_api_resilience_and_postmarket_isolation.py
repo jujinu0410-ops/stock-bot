@@ -5,7 +5,9 @@ Covers all 12 scenarios without network, GCS, Gmail, or live broker side effects
 from __future__ import annotations
 
 import errno
+import io
 import json
+import logging
 import os
 import shutil
 import sys
@@ -1081,54 +1083,88 @@ class TestVerificationGatesA_B_C(unittest.TestCase):
         self.assertEqual(cm_ok.exception.code, 0)
 
     def test_24_stage_status_persists_to_gcs_and_cloud_logging_without_masking_errors(self):
-        """24. stage_status persists to GCS and Cloud Logging across Stage A/B/C failures without leaking secrets or masking primary errors."""
+        """24. stage_status emits prefix-free single-line JSON to stdout and persists to GCS/local without masking primary errors."""
         with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
             runner0 = self._new_briefing_runner()
-            gen0 = self._seed_intraday_1335_bundle(runner0)
+            self._seed_intraday_1335_bundle(runner0)
 
         stage_blob = self.client.bucket("test-bucket").blob("stockbot-state/stage_status/20261130_POSTMARKET_1550.json")
+        local_stage = self.state_dir / "logs" / "stage_status_20261130_POSTMARKET_1550.json"
 
-        # 1) Stage A fails AND GCS stage_status upload also fails -> primary error preserved, secrets redacted, STAGE_STATUS_JSON logged
-        real_blob_cls = _MockBlob
-        orig_upload = real_blob_cls.upload_from_string
+        # 1) Stage A fails AND GCS stage_status upload also fails -> primary error preserved, secrets redacted, pure stdout JSON logged
+        orig_upload = _MockBlob.upload_from_string
 
         def failing_stage_upload(blob_self, data, *args, **kwargs):
             if "stage_status/" in blob_self.name:
                 raise RuntimeError("STAGE_STATUS_GCS_DOWN")
             return orig_upload(blob_self, data, *args, **kwargs)
 
+        stdout_a = io.StringIO()
         with patch.object(_MockBlob, "upload_from_string", side_effect=failing_stage_upload, autospec=True):
-            with self.assertLogs("stock_system", level="ERROR") as cm_a:
+            with patch("sys.stdout", stdout_a):
                 with self.assertRaises(ValueError) as err_a:
                     self._run_live_wired_runner(
-                        positions=ValueError("bad account token=SECRET123 Bearer SECRET_TOK_999"),
+                        positions=ValueError("bad account token=SECRET123 Authorization: Bearer SECRET_TOK_999"),
                         snapshot=self._valid_snapshot(),
                     )
         self.assertIn("bad account", str(err_a.exception))
-        log_a = "\n".join(cm_a.output)
-        self.assertIn("STAGE_STATUS_JSON", log_a)
-        self.assertNotIn("SECRET123", log_a)
-        self.assertNotIn("SECRET_TOK_999", log_a)
+        lines_a = [ln for ln in stdout_a.getvalue().splitlines() if ln.strip().startswith("{")]
+        self.assertEqual(len(lines_a), 1)
+        self.assertTrue(lines_a[0].startswith("{") and lines_a[0].endswith("}"))
+        doc_a = json.loads(lines_a[0])
+        self.assertEqual(doc_a["severity"], "ERROR")
+        self.assertEqual(doc_a["event"], "STOCKBOT_STAGE_STATUS")
+        self.assertNotIn("SECRET123", lines_a[0])
+        self.assertNotIn("SECRET_TOK_999", lines_a[0])
 
-        # 2) Stage B fails -> GCS durable stage_status blob records Stage A SUCCESS + Stage B FAILED
+        # 2) Stage B fails -> pure stdout JSON (severity=ERROR), local JSON, and GCS durable object match identically
         bad_snap = {"quotes": {}, "flows": {}, "errors": ["KOSPI: 키움(ka20001) 실패 token=MY_SEC"]}
-        with self.assertLogs("stock_system", level="ERROR") as cm_b:
-            res_b_runner, res_b = self._run_live_wired_runner(positions=self._valid_positions(), snapshot=bad_snap)
+        stdout_b = io.StringIO()
+        with patch("sys.stdout", stdout_b):
+            _, res_b = self._run_live_wired_runner(positions=self._valid_positions(), snapshot=bad_snap)
         self.assertEqual(res_b["status"], "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED")
         self.assertTrue(stage_blob.exists())
-        doc_b = json.loads(stage_blob.download_as_bytes().decode("utf-8"))
-        self.assertEqual(doc_b["event"], "STOCKBOT_STAGE_STATUS")
-        self.assertEqual(doc_b["stages"], {"account_sync": "SUCCESS", "market_quotes": "FAILED", "briefing": "SKIPPED"})
-        self.assertNotIn("MY_SEC", json.dumps(doc_b))
-        self.assertTrue(any("STAGE_STATUS_JSON" in ln for ln in cm_b.output))
+        lines_b = [ln for ln in stdout_b.getvalue().splitlines() if ln.strip().startswith("{")]
+        self.assertEqual(len(lines_b), 1)
+        doc_b_stdout = json.loads(lines_b[0])
+        doc_b_gcs = json.loads(stage_blob.download_as_bytes().decode("utf-8"))
+        doc_b_local = json.loads(local_stage.read_text(encoding="utf-8"))
+        self.assertEqual(doc_b_stdout, doc_b_gcs)
+        self.assertEqual(doc_b_stdout, doc_b_local)
+        self.assertEqual(doc_b_stdout["severity"], "ERROR")
+        self.assertEqual(doc_b_stdout["stages"], {"account_sync": "SUCCESS", "market_quotes": "FAILED", "briefing": "SKIPPED"})
+        self.assertNotIn("MY_SEC", lines_b[0])
 
-        # 3) Stage C fails (SMTP_DOWN) -> GCS durable stage_status blob records Stage C FAILED
-        with self.assertLogs("stock_system", level="ERROR"):
+        # 3) Stage C fails (SMTP_DOWN) -> severity=ERROR, failure_stage=BRIEFING_DISPATCH
+        stdout_c = io.StringIO()
+        with patch("sys.stdout", stdout_c):
             with self.assertRaises(RuntimeError):
                 self._run_live_wired_runner(positions=self._valid_positions(), snapshot=self._valid_snapshot(), send_ok=False)
-        doc_c = json.loads(stage_blob.download_as_bytes().decode("utf-8"))
+        lines_c = [ln for ln in stdout_c.getvalue().splitlines() if ln.strip().startswith("{")]
+        self.assertEqual(len(lines_c), 1)
+        doc_c = json.loads(lines_c[0])
+        self.assertEqual(doc_c["severity"], "ERROR")
         self.assertEqual(doc_c["stages"], {"account_sync": "SUCCESS", "market_quotes": "SUCCESS", "briefing": "FAILED"})
         self.assertEqual(doc_c["failure_stage"], "BRIEFING_DISPATCH")
+
+        # 4) Full success -> severity=INFO pure stdout JSON, existing file logging remains intact
+        with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
+            runner_ok = self._new_briefing_runner()
+            self._seed_intraday_1335_bundle(runner_ok)
+        stdout_ok = io.StringIO()
+        with patch("sys.stdout", stdout_ok):
+            with self.assertLogs("stock_system", level="INFO") as cm_info:
+                _, res_ok = self._run_live_wired_runner(positions=self._valid_positions(), snapshot=self._valid_snapshot())
+        self.assertEqual(res_ok["status"], "SUCCESS")
+        lines_ok = [ln for ln in stdout_ok.getvalue().splitlines() if ln.strip().startswith("{")]
+        self.assertEqual(len(lines_ok), 1)
+        doc_ok = json.loads(lines_ok[0])
+        self.assertEqual(doc_ok["severity"], "INFO")
+        self.assertIsNone(doc_ok["failure_stage"])
+        self.assertEqual(doc_ok["stages"], {"account_sync": "SUCCESS", "market_quotes": "SUCCESS", "briefing": "SUCCESS"})
+        stock_logger = logging.getLogger("stock_system")
+        self.assertTrue(any(isinstance(h, logging.FileHandler) for h in stock_logger.handlers))
+        self.assertTrue(any("[CloudRunner]" in ln or "StockSystem" in ln or "CloudRunner" in ln for ln in cm_info.output))
 
     def test_25_kiwoom_briefing_pacing_enforces_034s_across_ka20001_ka10051_and_pagination(self):
         """25. MarketBriefingCollector paces every ka20001, ka10051, and paginated call at >= 0.34s (<= 3 req/s)."""
@@ -1197,6 +1233,76 @@ class TestVerificationGatesA_B_C(unittest.TestCase):
         deltas = [call_times[i + 1] - call_times[i] for i in range(len(call_times) - 1)]
         for delta in deltas:
             self.assertGreaterEqual(delta, 0.34 - 1e-9)
+
+    def test_26_stage_status_masks_all_secret_types_formats_and_nested_structures(self):
+        """26. _write_stage_status recursively masks all secret patterns across stdout, local JSON, and GCS JSON."""
+        with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
+            runner = self._new_briefing_runner()
+
+        secrets = [
+            "VAL_ACCESS_TOK_101",
+            "VAL_REFRESH_TOK_102",
+            "VAL_ID_TOK_103",
+            "VAL_API_KEY_104",
+            "VAL_API_DASH_KEY_105",
+            "VAL_APIKEY_106",
+            "VAL_APP_KEY_107",
+            "VAL_APPKEY_108",
+            "VAL_APP_SECRET_109",
+            "VAL_APPSECRET_110",
+            "VAL_CLIENT_SECRET_111",
+            "VAL_SECRET_112",
+            "VAL_PASSWORD_113",
+            "VAL_PASSWD_114",
+            "VAL_BEARER_JWT_115",
+            "VAL_JSON_SPACE_116",
+            "VAL_KV_SPACE_117",
+        ]
+        payload = {
+            "stages": {"account_sync": "SUCCESS", "market_quotes": "FAILED", "briefing": "SKIPPED"},
+            "failure_stage": "MARKET_QUOTES",
+            "error_code": f"api_key={secrets[3]} reason=timeout_ka20001",
+            "error_detail": (
+                f'{{"Access_Token": "{secrets[15]}", "refresh_token": "{secrets[1]}"}} '
+                f'id_token={secrets[2]} API-KEY="{secrets[16]}" apikey={secrets[5]} Authorization: Bearer {secrets[14]}'
+            ),
+            "provider_errors": [
+                f"app_key={secrets[6]} app_secret={secrets[8]} endpoint=ka20001",
+                f"appkey={secrets[7]} appsecret={secrets[9]} client_secret={secrets[10]}",
+                f"secret={secrets[11]} password={secrets[12]} passwd='{secrets[13]}' status=503",
+            ],
+            "nested_context": {
+                "access_token": secrets[0],
+                "auth_header": {"Authorization": f"Bearer {secrets[14]}"},
+                "items": [
+                    {"api-key": secrets[4], "note": "keep_diagnostic_context"},
+                    f'{{"passwd": "{secrets[13]}"}}',
+                ],
+            },
+        }
+        stdout_cap = io.StringIO()
+        with patch("sys.stdout", stdout_cap):
+            local_path = runner._write_stage_status(payload)
+
+        raw_stdout = stdout_cap.getvalue().strip()
+        stdout_doc = json.loads(raw_stdout)
+        local_doc = json.loads(local_path.read_text(encoding="utf-8"))
+        gcs_blob = self.client.bucket("test-bucket").blob(f"stockbot-state/stage_status/{runner.run_id}.json")
+        gcs_doc = json.loads(gcs_blob.download_as_bytes().decode("utf-8"))
+
+        self.assertEqual(stdout_doc, local_doc)
+        self.assertEqual(stdout_doc, gcs_doc)
+        self.assertEqual(stdout_doc["severity"], "ERROR")
+        self.assertIn("reason=timeout_ka20001", stdout_doc["error_code"])
+        self.assertIn("endpoint=ka20001", stdout_doc["provider_errors"][0])
+        self.assertEqual(stdout_doc["nested_context"]["access_token"], "[REDACTED]")
+        self.assertEqual(stdout_doc["nested_context"]["auth_header"]["Authorization"], "Bearer [REDACTED]")
+        self.assertEqual(stdout_doc["nested_context"]["items"][0]["api-key"], "[REDACTED]")
+        self.assertEqual(stdout_doc["nested_context"]["items"][0]["note"], "keep_diagnostic_context")
+
+        for blob_text in (raw_stdout, local_path.read_text(encoding="utf-8"), gcs_blob.download_as_bytes().decode("utf-8")):
+            for sec in secrets:
+                self.assertNotIn(sec, blob_text)
 
 
 if __name__ == "__main__":

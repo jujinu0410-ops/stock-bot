@@ -192,18 +192,72 @@ def validate_live_account_positions(
     return validated
 
 
-def _sanitize_stage_text(value: Any, max_len: int = 240) -> Optional[str]:
-    """Redact potential bearer tokens or key=value secrets before logging or uploading diagnostics."""
+_SECRET_KEY_PATTERN = (
+    r"(?:access[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"api[_-]?key|app[_-]?key|app[_-]?secret|client[_-]?secret|"
+    r"secret|token|pass(?:word|wd))"
+)
+_QUOTED_BEARER_RE = re.compile(
+    r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*)(['\"])\s*bearer\s+(?:\\.|(?!\2).)*\2"
+)
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[^\s\"',;}\]]+")
+_QUOTED_SECRET_KV_RE = re.compile(
+    rf"(?i)(['\"]?{_SECRET_KEY_PATTERN}['\"]?\s*[:=]\s*)(['\"])(?:\\.|(?!\2).)*\2"
+)
+_UNQUOTED_SECRET_KV_RE = re.compile(
+    rf"(?i)(\b{_SECRET_KEY_PATTERN}\b\s*[:=]\s*)(?!\[REDACTED\])[^\s\"',;}}\]]+"
+)
+_SECRET_KEY_NAME_RE = re.compile(r"^(?:accesstoken|refreshtoken|idtoken|apikey|appkey|appsecret|clientsecret|secret|token|password|passwd)$")
+
+
+def _is_secret_key_name(key_name: Optional[str]) -> bool:
+    if not key_name:
+        return False
+    normalized = re.sub(r"[^a-z0-9]", "", str(key_name).lower())
+    return bool(_SECRET_KEY_NAME_RE.match(normalized))
+
+
+def _sanitize_stage_text(value: Any, max_len: Optional[int] = 240) -> Optional[str]:
+    """Redact credentials/tokens across JSON, key=value, and Bearer formats before any truncation."""
     if value is None:
         return None
     text = str(value)
-    text = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", text)
-    text = re.sub(
-        r"(?i)\b(appkey|appsecret|secret|token|password)\b\s*[:=]\s*\S+",
-        r"\1=[REDACTED]",
-        text,
-    )
-    return text[:max_len]
+    text = _QUOTED_BEARER_RE.sub(r"\1\2Bearer [REDACTED]\2", text)
+    text = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    text = _QUOTED_SECRET_KV_RE.sub(r"\1\2[REDACTED]\2", text)
+    text = _UNQUOTED_SECRET_KV_RE.sub(r"\1[REDACTED]", text)
+    if max_len is not None:
+        return text[:max_len]
+    return text
+
+
+def _sanitize_stage_value(
+    value: Any,
+    *,
+    key_name: Optional[str] = None,
+    max_str_len: Optional[int] = None,
+) -> Any:
+    """Recursively sanitize dicts, lists/tuples, and string scalars for stage_status."""
+    if isinstance(value, dict):
+        return {
+            k: _sanitize_stage_value(v, key_name=str(k), max_str_len=max_str_len)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_stage_value(item, key_name=key_name, max_str_len=max_str_len)
+            for item in value
+        ]
+    if key_name and str(key_name).strip().lower() == "authorization" and value is not None:
+        text = str(value)
+        if re.search(r"(?i)\bbearer\b", text):
+            return "Bearer [REDACTED]"
+        return "[REDACTED]"
+    if _is_secret_key_name(key_name) and value is not None:
+        return "[REDACTED]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _sanitize_stage_text(value, max_len=max_str_len)
 
 
 def _summarize_missing_market_data(snapshot: Any) -> tuple[List[str], List[str]]:
@@ -460,23 +514,32 @@ class CloudRunner:
             return {"status": "FAILED", "error": str(exc)}
 
     def _write_stage_status(self, status_payload: Dict[str, Any]) -> Path:
-        """Persist secret-free stage status locally, to Cloud Logging JSON, and to durable GCS."""
+        """Persist secret-free stage status as pure stdout Cloud Logging JSON, local JSON, and GCS object."""
         gcs_object = f"{self.state_adapter.prefix}/stage_status/{self.run_id}.json"
-        sanitized_payload = dict(status_payload)
+        sanitized_payload = _sanitize_stage_value(dict(status_payload or {}))
         for key, max_len in (
             ("error_code", 120),
             ("error_detail", 240),
             ("account_error", 240),
             ("market_error", 240),
         ):
-            if key in sanitized_payload:
-                sanitized_payload[key] = _sanitize_stage_text(sanitized_payload.get(key), max_len)
+            if key in sanitized_payload and isinstance(sanitized_payload[key], str):
+                sanitized_payload[key] = sanitized_payload[key][:max_len]
         if "provider_errors" in sanitized_payload and isinstance(sanitized_payload["provider_errors"], list):
             sanitized_payload["provider_errors"] = [
-                _sanitize_stage_text(err, 160) or "" for err in sanitized_payload["provider_errors"]
+                (err[:160] if isinstance(err, str) else _sanitize_stage_text(err, 160) or "")
+                for err in sanitized_payload["provider_errors"]
             ]
 
+        stages_map = sanitized_payload.get("stages") if isinstance(sanitized_payload.get("stages"), dict) else {}
+        is_error = bool(
+            sanitized_payload.get("failure_stage")
+            or any(val == "FAILED" for val in stages_map.values())
+        )
+        severity = "ERROR" if is_error else "INFO"
+
         record = {
+            "severity": severity,
             "event": "STOCKBOT_STAGE_STATUS",
             "run_id": self.run_id,
             "dispatch_id": self.dispatch_id,
@@ -486,12 +549,14 @@ class CloudRunner:
             "stage_status_gcs_path": gcs_object,
             **sanitized_payload,
         }
-        payload_text = json.dumps(record, ensure_ascii=False, indent=2)
-        structured_line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-        if record.get("failure_stage"):
-            logger.error("STAGE_STATUS_JSON %s", structured_line)
-        else:
-            logger.info("STAGE_STATUS_JSON %s", structured_line)
+        default_ser = lambda obj: _sanitize_stage_text(obj, 240)
+        payload_text = json.dumps(record, ensure_ascii=False, indent=2, default=default_ser)
+        structured_line = json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=default_ser)
+        try:
+            sys.stdout.write(structured_line + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
 
         path = self.state_dir / "logs" / f"stage_status_{self.run_id}.json"
         try:
@@ -608,7 +673,7 @@ class CloudRunner:
                 market_validate_fn(probe_snapshot)
                 market_status = "SUCCESS"
             except Exception as m_exc:
-                market_err = str(m_exc)[:240]
+                market_err = _sanitize_stage_text(m_exc, 240)
                 missing_markets, provider_errors = _summarize_missing_market_data(probe_snapshot)
 
             self._write_stage_status({
@@ -625,8 +690,8 @@ class CloudRunner:
                     else "ACCOUNT_SYNC"
                 ),
                 "error_code": type(exc).__name__,
-                "error_detail": str(exc)[:240],
-                "account_error": str(exc)[:240],
+                "error_detail": _sanitize_stage_text(exc, 240),
+                "account_error": _sanitize_stage_text(exc, 240),
                 "market_error": market_err,
                 "missing_markets": missing_markets,
                 "provider_errors": provider_errors,
@@ -640,10 +705,11 @@ class CloudRunner:
             market_validate_fn(snapshot)
         except Exception as exc:
             missing_markets, provider_errors = _summarize_missing_market_data(snapshot)
+            safe_exc_msg = _sanitize_stage_text(exc, 240) or ""
             logger.error(
                 "[CloudRunner] Stage B market validation failed run_id=%s error=%s missing=%s provider_errors=%s",
                 self.run_id,
-                str(exc)[:160],
+                safe_exc_msg[:160],
                 missing_markets,
                 provider_errors,
             )
@@ -657,8 +723,8 @@ class CloudRunner:
                 "account_sync_bundle_path": account_bundle_path,
                 "postmarket_1550_synced": postmarket_synced,
                 "failure_stage": "MARKET_QUOTES",
-                "error_code": str(exc)[:120],
-                "error_detail": str(exc)[:240],
+                "error_code": safe_exc_msg[:120],
+                "error_detail": safe_exc_msg,
                 "missing_markets": missing_markets,
                 "provider_errors": provider_errors,
             })
@@ -670,7 +736,7 @@ class CloudRunner:
                 "account_sync_bundle_path": account_bundle_path,
                 "postmarket_1550_synced": postmarket_synced,
                 "failure_stage": "MARKET_QUOTES",
-                "error_code": str(exc)[:120],
+                "error_code": safe_exc_msg[:120],
                 "missing_markets": missing_markets,
                 "provider_errors": provider_errors,
             }
@@ -788,7 +854,7 @@ class CloudRunner:
                 "postmarket_1550_synced": postmarket_synced,
                 "failure_stage": "BRIEFING_DISPATCH",
                 "error_code": type(exc).__name__,
-                "error_detail": str(exc)[:240],
+                "error_detail": _sanitize_stage_text(exc, 240),
                 "missing_markets": [],
                 "provider_errors": provider_errors,
             })
