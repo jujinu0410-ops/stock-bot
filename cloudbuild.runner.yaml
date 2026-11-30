@@ -30,36 +30,31 @@ steps:
   - name: 'gcr.io/cloud-builders/gcloud'
     id: 'preflight-project-sha-and-immutable-tags'
     entrypoint: 'bash'
-    env:
-      - 'PROJECT_ID=$PROJECT_ID'
-      - 'GIT_SHA=${_GIT_SHA}'
     args:
       - '-ceu'
       - |
+        set -o pipefail
         test "$PROJECT_ID" = "stock-monitoring-prod" || {
-          echo "[FAIL] Unexpected project: $PROJECT_ID"
+          echo "[FAIL] Unexpected Cloud Build project."
           exit 1
         }
 
-        [[ "$GIT_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+        [[ "${_GIT_SHA}" =~ ^[0-9a-f]{40}$ ]] || {
           echo "[FAIL] _GIT_SHA must be a full 40-character lowercase commit SHA."
           exit 1
         }
 
-        IMMUTABLE_TAGS="$(gcloud artifacts repositories describe stockbot-repo \
+        gcloud artifacts repositories describe stockbot-repo \
           --project="$PROJECT_ID" \
           --location=asia-northeast3 \
-          --format='value(dockerConfig.immutableTags)')"
-
-        [[ "$IMMUTABLE_TAGS" == "True" || "$IMMUTABLE_TAGS" == "true" ]] || {
-          echo "[FAIL] Artifact Registry repository stockbot-repo must have immutable tags enabled."
-          echo "[INFO] This build does not change repository settings."
-          exit 1
-        }
+          --format='value(dockerConfig.immutableTags)' | grep -E '^(True|true)$' >/dev/null || {
+            echo "[FAIL] Artifact Registry stockbot-repo must have immutable tags enabled."
+            echo "[INFO] This build does not change repository settings."
+            exit 1
+          }
 
         echo "[OK] Project, SHA format, and immutable-tag policy verified."
-        echo "[INFO] Source revision label: $GIT_SHA"
-
+        echo "[INFO] Source revision: ${_GIT_SHA}"
   - name: 'gcr.io/cloud-builders/docker'
     id: 'build-runner-test-image'
     args:
@@ -172,27 +167,45 @@ steps:
       - '.'
 
   - name: 'gcr.io/cloud-builders/docker'
-    id: 'verify-runtime-image-and-m30-wrapper'
+    id: 'verify-runtime-image-metadata'
     entrypoint: 'bash'
-    env:
-      - 'GIT_SHA=${_GIT_SHA}'
-      - 'IMAGE_URI=asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}'
     args:
       - '-ceu'
       - |
-        REVISION="$(docker image inspect --format='{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE_URI")"
-        test "$REVISION" = "$GIT_SHA" || {
-          echo "[FAIL] OCI revision label mismatch."
-          exit 1
-        }
+        set -o pipefail
+        IMAGE_URI='asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}'
 
-        ENTRYPOINT="$(docker image inspect --format='{{json .Config.Entrypoint}}' "$IMAGE_URI")"
-        test "$ENTRYPOINT" = '["python","cloud_runner.py"]' || {
-          echo "[FAIL] Unexpected runtime ENTRYPOINT: $ENTRYPOINT"
-          exit 1
-        }
+        docker image inspect --format='{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE_URI" \
+          | grep -Fx '${_GIT_SHA}' >/dev/null
+        docker image inspect --format='{{json .Config.Entrypoint}}' "$IMAGE_URI" \
+          | grep -Fx '["python","cloud_runner.py"]' >/dev/null
+        docker image inspect --format='{{.Config.WorkingDir}}' "$IMAGE_URI" \
+          | grep -Fx '/app' >/dev/null
+        docker image inspect --format='{{.Config.User}}' "$IMAGE_URI" \
+          | grep -Fx 'stockbot' >/dev/null
 
-        PYTHON_PROBE="$(cat <<'PY'
+        echo "[OK] OCI revision, entrypoint, working directory, and runtime user verified."
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'verify-runtime-image-and-m30-wrapper'
+    args:
+      - 'run'
+      - '--rm'
+      - '--env'
+      - 'STOCKBOT_TEST_MODE=1'
+      - '--env'
+      - 'STOCKBOT_CLOUD_MODE=1'
+      - '--env'
+      - 'STOCKBOT_STATE_DIR=/tmp/stockbot'
+      - '--env'
+      - 'STOCKBOT_REPORT_PROFILE=MARKET_BRIEFING'
+      - '--env'
+      - 'TZ=Asia/Seoul'
+      - '--entrypoint'
+      - 'python'
+      - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}'
+      - '-c'
+      - |
         import os
         import pathlib
         import subprocess
@@ -248,18 +261,7 @@ steps:
         assert help_result.returncode == 0, help_result.stdout + help_result.stderr
         assert "--mode" in help_result.stdout and "--session" in help_result.stdout
 
-        print("[OK] Runtime layout, OCI revision, Stage A/B/C wiring, and M30 wrapper verified.")
-        PY
-        )"
-
-        docker run --rm \
-          --env STOCKBOT_CLOUD_MODE=1 \
-          --env STOCKBOT_STATE_DIR=/tmp/stockbot \
-          --env STOCKBOT_REPORT_PROFILE=MARKET_BRIEFING \
-          --env TZ=Asia/Seoul \
-          --entrypoint python \
-          "$IMAGE_URI" \
-          -c "$PYTHON_PROBE"
+        print("[OK] Runtime layout, Stage A/B/C wiring, CLI sessions, and M30 wrapper verified.")
 
 images:
   - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}'
