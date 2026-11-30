@@ -16,6 +16,12 @@ import re
 from src.utils.logger import logger
 from src.analysis.marketcap_leadership_radar import build_marketcap_radar_section_html
 
+
+def generate_market_briefing_html_v2(snapshot, holdings, disclosures=None, previous=None):
+    """New report profile; legacy/internal strategy renderers remain available."""
+    from src.notifications.market_briefing_renderer import render_market_briefing
+    return render_market_briefing(snapshot, holdings, disclosures, previous)
+
 MANDATORY_STOCK_KEYS = [
     "stock_code",
     "stock_name",

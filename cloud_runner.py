@@ -85,9 +85,21 @@ def get_current_kst_time() -> datetime:
         return datetime.now(timezone(timedelta(hours=9)))
 
 
-def resolve_session_code(kst_dt: datetime, report_mode: str) -> str:
+def resolve_session_code(
+    kst_dt: datetime,
+    report_mode: str,
+    report_session: Optional[str] = None,
+) -> str:
     """Returns the scheduled report session represented by a KST run time."""
     mode = (report_mode or "").strip().upper()
+    from src.notifications.market_briefing_data import enabled as briefing_enabled, SESSIONS, kst
+    if report_session is not None:
+        if not briefing_enabled() or report_session not in SESSIONS or SESSIONS[report_session][0] != mode:
+            raise ValueError(f"INVALID_BRIEFING_SESSION: session={report_session!r} mode={mode!r}")
+        return report_session
+    if briefing_enabled() and mode in ("INTRADAY", "POSTMARKET"):
+        kst_dt = kst(kst_dt)
+        return "1550" if mode == "POSTMARKET" else ("1335" if kst_dt.hour >= 13 else "0935")
     if mode == "INTRADAY":
         # Both intraday schedulers pass only --mode INTRADAY.  Their KST
         # trigger windows must therefore have distinct idempotency keys.
@@ -107,10 +119,14 @@ def resolve_session_code(kst_dt: datetime, report_mode: str) -> str:
         )
 
 
-def build_run_id(kst_dt: datetime, report_mode: str) -> str:
+def build_run_id(
+    kst_dt: datetime,
+    report_mode: str,
+    report_session: Optional[str] = None,
+) -> str:
     """Builds deterministic run ID, e.g. 20260901_INTRADAY_1120."""
     mode = (report_mode or "").strip().upper()
-    session_code = resolve_session_code(kst_dt, mode)
+    session_code = resolve_session_code(kst_dt, mode, report_session=report_session)
     date_str = kst_dt.strftime("%Y%m%d")
     return f"{date_str}_{mode}_{session_code}"
 
@@ -201,11 +217,21 @@ class CloudRunner:
         storage_client: Any = None,
         force: bool = False,
         asof_dt: Optional[datetime] = None,
+        report_session: Optional[str] = None,
     ):
         self.kst_now = asof_dt or get_current_kst_time()
         self.report_mode = self._resolve_report_mode(report_mode)
-        self.session_code = resolve_session_code(self.kst_now, self.report_mode)
-        self.run_id = build_run_id(self.kst_now, self.report_mode)
+        self.report_session = report_session
+        self.session_code = resolve_session_code(
+            self.kst_now,
+            self.report_mode,
+            report_session=report_session,
+        )
+        self.run_id = build_run_id(
+            self.kst_now,
+            self.report_mode,
+            report_session=report_session,
+        )
         self.dispatch_id = f"{self.kst_now.strftime('%Y%m%d')}_{self.session_code}"
 
         self.state_dir = Path(
@@ -385,7 +411,9 @@ class CloudRunner:
         even when maintenance fails, but the failure is logged and returned in bundle
         metadata for observability.
         """
-        if self.report_mode != "POSTMARKET":
+        from src.notifications.market_briefing_data import enabled as briefing_enabled
+
+        if self.report_mode != "POSTMARKET" or briefing_enabled():
             return None
 
         try:
@@ -645,6 +673,111 @@ class CloudRunner:
             })
             raise
 
+    def _run_market_briefing_decoupled(
+        self,
+        current_generation: Optional[int],
+        db: DatabaseManager,
+    ) -> Dict[str, Any]:
+        """Wire live MARKET_BRIEFING execution through decoupled Stage A/B/C isolation."""
+        from src.api.kiwoom_api import KiwoomAPIClient
+        from src.engine.portfolio_manager import PortfolioManager
+        from src.notifications.gmail_notifier import EMAIL_RENDER_VERSION, GmailNotifier
+        from src.notifications.market_briefing_data import (
+            MarketBriefingCollector,
+            SESSIONS,
+            account_holdings,
+            assert_dispatchable,
+            load_morning_snapshot,
+            save_morning_snapshot,
+        )
+
+        kiwoom = KiwoomAPIClient()
+
+        def account_sync_fn(db_mgr: DatabaseManager) -> List[Dict[str, Any]]:
+            return PortfolioManager(db_mgr, kiwoom).sync_portfolio_from_kiwoom()
+
+        def market_collect_fn() -> Dict[str, Any]:
+            return MarketBriefingCollector(kiwoom).collect(self.kst_now, self.session_code)
+
+        def briefing_build_fn(
+            positions: List[Dict[str, Any]],
+            snapshot: Dict[str, Any],
+        ) -> Dict[str, Any]:
+            summary_holdings = account_holdings(positions)
+            disclosures: List[Dict[str, Any]] = []
+            try:
+                from src.api.dart_api import DartAPIClient
+
+                disclosures = DartAPIClient().get_recent_disclosures_briefing(
+                    positions,
+                    target_date=self.kst_now.strftime("%Y%m%d"),
+                )
+            except Exception as exc:
+                logger.warning("[CloudRunner MARKET_BRIEFING] DART disclosures skipped: %s", exc)
+
+            prior_morning = load_morning_snapshot(self.state_dir, snapshot["request_date"])
+            notifier = GmailNotifier()
+            html_report = notifier.generate_html_report(
+                date_str=self.kst_now.strftime("%Y-%m-%d %H:%M KST"),
+                total_count=len(summary_holdings),
+                caught_signals=[],
+                all_results=[],
+                held_portfolio=positions,
+                disclosures=disclosures,
+                report_session=self.session_code,
+                market_briefing=snapshot,
+                market_holdings=summary_holdings,
+                morning_briefing=prior_morning,
+            )
+
+            render_version = getattr(notifier, "render_version", EMAIL_RENDER_VERSION)
+            if render_version != "V2" or getattr(notifier, "fallback_occurred", False):
+                raise RuntimeError("EMAIL_RENDER_VERSION=V2 required for MARKET_BRIEFING dispatch")
+
+            required_html = [
+                'data-render-version="V2"',
+                'data-report-kind="MARKET_BRIEFING"',
+                'data-held-stock-codes=',
+                '시장 대시보드',
+                '시장 해석',
+                '보유종목 한눈에 보기',
+            ]
+            forbidden_html = [
+                '5단계 매매 대응전략 매트릭스',
+                '일봉/30분봉 수급 원자값 연동 표',
+                '내 계좌 보유 종목 정밀 평가',
+                '관심 종목 리포트',
+                '신규 매수 신호',
+                'data-render-version="V1"',
+            ]
+            missing_req = [s for s in required_html if s not in html_report]
+            found_forbid = [s for s in forbidden_html if s in html_report]
+            if missing_req or found_forbid:
+                raise RuntimeError(
+                    f"BRIEFING_HTML_GATE_FAILED: missing={missing_req} forbidden={found_forbid}"
+                )
+
+            save_morning_snapshot(self.state_dir, snapshot)
+            session_label = SESSIONS[self.session_code][1]
+            subject = f"[StockBot] {session_label} ({self.kst_now.strftime('%Y-%m-%d')})"
+            return {
+                "subject": subject,
+                "html_report": html_report,
+                "notifier": notifier,
+                "dispatch_id": self.dispatch_id,
+                "dispatch_tag": f"{self.report_mode}_{self.session_code}",
+                "attachments": [],
+            }
+
+        return self.run_decoupled_briefing_pipeline(
+            db=db,
+            current_generation=current_generation,
+            account_sync_fn=account_sync_fn,
+            market_collect_fn=market_collect_fn,
+            market_validate_fn=assert_dispatchable,
+            briefing_build_fn=briefing_build_fn,
+        )
+
     def _run_fresh(
         self,
         manifest: Dict[str, Any],
@@ -670,6 +803,11 @@ class CloudRunner:
 
         os.environ["STOCKBOT_STATE_DIR"] = str(self.state_dir)
         os.environ["STOCKBOT_CLOUD_MODE"] = "1"
+
+        from src.notifications.market_briefing_data import enabled as briefing_enabled
+
+        if briefing_enabled() and self.report_mode in ("INTRADAY", "POSTMARKET"):
+            return self._run_market_briefing_decoupled(current_generation, db)
 
         from main import run_post_market_analysis
 
@@ -914,6 +1052,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Report mode",
     )
     parser.add_argument("--force", action="store_true", help="Bypass idempotency check")
+    parser.add_argument(
+        "--session",
+        choices=["0935", "1335", "1550"],
+        help="Pinned briefing session for MARKET_BRIEFING profile",
+    )
     parser.add_argument("--state-dir", type=str, help="State directory")
     parser.add_argument("--bucket", type=str, help="GCS bucket name")
     parser.add_argument("--prefix", type=str, default="stockbot-state", help="GCS prefix")
@@ -930,6 +1073,7 @@ def main():
         prefix=args.prefix,
         state_dir=Path(args.state_dir) if args.state_dir else None,
         force=args.force,
+        report_session=args.session,
     )
 
     try:
