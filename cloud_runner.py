@@ -192,6 +192,20 @@ def validate_live_account_positions(
     return validated
 
 
+def _sanitize_stage_text(value: Any, max_len: int = 240) -> Optional[str]:
+    """Redact potential bearer tokens or key=value secrets before logging or uploading diagnostics."""
+    if value is None:
+        return None
+    text = str(value)
+    text = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", text)
+    text = re.sub(
+        r"(?i)\b(appkey|appsecret|secret|token|password)\b\s*[:=]\s*\S+",
+        r"\1=[REDACTED]",
+        text,
+    )
+    return text[:max_len]
+
+
 def _summarize_missing_market_data(snapshot: Any) -> tuple[List[str], List[str]]:
     """Extract secret-free missing market tags and Kiwoom errors from a briefing snapshot."""
     if not isinstance(snapshot, dict):
@@ -205,7 +219,7 @@ def _summarize_missing_market_data(snapshot: Any) -> tuple[List[str], List[str]]
     for market in ("KOSPI", "KOSDAQ"):
         if (flows.get(market) or {}).get("status") != "AVAILABLE":
             missing.append(f"FLOW:{market}")
-    errors = [str(err)[:160] for err in (snapshot.get("errors") or [])]
+    errors = [_sanitize_stage_text(err, 160) or "" for err in (snapshot.get("errors") or [])]
     return missing, errors
 
 
@@ -446,19 +460,57 @@ class CloudRunner:
             return {"status": "FAILED", "error": str(exc)}
 
     def _write_stage_status(self, status_payload: Dict[str, Any]) -> Path:
-        """Persist secret-free stage status JSON for independent Stage A/B/C diagnostics."""
-        logs_dir = self.state_dir / "logs"
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        path = logs_dir / f"stage_status_{self.run_id}.json"
+        """Persist secret-free stage status locally, to Cloud Logging JSON, and to durable GCS."""
+        gcs_object = f"{self.state_adapter.prefix}/stage_status/{self.run_id}.json"
+        sanitized_payload = dict(status_payload)
+        for key, max_len in (
+            ("error_code", 120),
+            ("error_detail", 240),
+            ("account_error", 240),
+            ("market_error", 240),
+        ):
+            if key in sanitized_payload:
+                sanitized_payload[key] = _sanitize_stage_text(sanitized_payload.get(key), max_len)
+        if "provider_errors" in sanitized_payload and isinstance(sanitized_payload["provider_errors"], list):
+            sanitized_payload["provider_errors"] = [
+                _sanitize_stage_text(err, 160) or "" for err in sanitized_payload["provider_errors"]
+            ]
+
         record = {
+            "event": "STOCKBOT_STAGE_STATUS",
             "run_id": self.run_id,
             "dispatch_id": self.dispatch_id,
             "report_mode": self.report_mode,
             "session_code": self.session_code,
             "timestamp_kst": get_current_kst_time().strftime("%Y-%m-%d %H:%M:%S"),
-            **status_payload,
+            "stage_status_gcs_path": gcs_object,
+            **sanitized_payload,
         }
-        path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        payload_text = json.dumps(record, ensure_ascii=False, indent=2)
+        structured_line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        if record.get("failure_stage"):
+            logger.error("STAGE_STATUS_JSON %s", structured_line)
+        else:
+            logger.info("STAGE_STATUS_JSON %s", structured_line)
+
+        path = self.state_dir / "logs" / f"stage_status_{self.run_id}.json"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(payload_text, encoding="utf-8")
+        except Exception as exc:
+            logger.warning("[CloudRunner] Local stage_status write skipped run_id=%s err=%s", self.run_id, type(exc).__name__)
+
+        try:
+            client = self.state_adapter._get_storage_client()
+            if client is not None and self.state_adapter.bucket_name:
+                blob = client.bucket(self.state_adapter.bucket_name).blob(gcs_object)
+                blob.upload_from_string(payload_text.encode("utf-8"), content_type="application/json")
+        except Exception as exc:
+            logger.warning(
+                "[CloudRunner] GCS stage_status upload failed without masking primary result run_id=%s err=%s",
+                self.run_id,
+                type(exc).__name__,
+            )
         return path
 
     def run_decoupled_briefing_pipeline(
@@ -1150,16 +1202,27 @@ def main():
 
     try:
         res = runner.run()
-        print(f"CloudRunner Result: {res.get('status')}")
-        if res.get("status") in (
+        status = res.get("status")
+        print(f"CloudRunner Result: {status}")
+        if status in (
             "SUCCESS",
-            "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED",
             _SM_ALREADY_COMPLETED,
             _SM_RESUME,
             "SKIPPED_NO_NEW_30M_BAR",
             "SKIPPED_NON_TRADING_DAY",
         ):
             sys.exit(0)
+        elif status == "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED":
+            logger.error(
+                "[CloudRunner] PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED: "
+                "account_sync=SUCCESS (bundle=%s, postmarket_1550_synced=%s) | "
+                "market_briefing=FAILED (error=%s, missing=%s)",
+                res.get("account_sync_bundle_path"),
+                res.get("postmarket_1550_synced"),
+                res.get("error_code"),
+                res.get("missing_markets"),
+            )
+            sys.exit(1)
         else:
             sys.exit(1)
     except Exception as e:

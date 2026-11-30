@@ -17,6 +17,7 @@ SESSIONS = {'0935': ('INTRADAY', '장초반 브리핑 (09:35)'),
 INDICES = [('KOSPI', '0', '001'), ('KOSDAQ', '1', '101'), ('KOSPI200', '2', '201')]
 REQUIRED_INDICES = ('KOSPI', 'KOSDAQ', 'KOSPI200')
 FLOW_MARKETS = ('KOSPI', 'KOSDAQ')
+KIWOOM_MIN_INTERVAL_SEC = 0.34
 
 
 def enabled():
@@ -157,10 +158,20 @@ def assert_dispatchable(snapshot):
 
 class MarketBriefingCollector:
     """Only allowlisted Kiwoom market-data endpoints; no account/order/mail/state writes."""
-    def __init__(self, kiwoom, session=None, clock=None):
+    def __init__(self, kiwoom, session=None, clock=None, min_interval=KIWOOM_MIN_INTERVAL_SEC, monotonic=None):
         self.kiwoom = kiwoom
         self.http = session or requests.Session()
         self.clock = clock or (lambda: datetime.now(KST))
+        self.min_interval = max(float(min_interval), KIWOOM_MIN_INTERVAL_SEC)
+        self._monotonic = monotonic or time.monotonic
+        self._last_kiwoom_call = None
+
+    def _pace_kiwoom_call(self):
+        if self._last_kiwoom_call is not None:
+            wait = self.min_interval - (self._monotonic() - self._last_kiwoom_call)
+            if wait > 0:
+                time.sleep(wait)
+        self._last_kiwoom_call = self._monotonic()
 
     def _kiwoom(self, api, body, paginate=False):
         assert api in ('ka20001', 'ka10051')
@@ -171,6 +182,7 @@ class MarketBriefingCollector:
         next_key = ''
         seen = set()
         for _ in range(20):
+            self._pace_kiwoom_call()
             response = self.http.post(
                 'https://api.kiwoom.com/api/dostk/sect',
                 json=body,
@@ -189,7 +201,6 @@ class MarketBriefingCollector:
             if not next_key or next_key in seen:
                 raise ValueError('Broken flow pagination')
             seen.add(next_key)
-            time.sleep(.25)
         raise ValueError('Flow pagination limit')
 
     def collect(self, asof, session_code):
@@ -216,7 +227,6 @@ class MarketBriefingCollector:
             except (ValueError, KeyError, requests.RequestException) as exc:
                 logger.warning("Kiwoom ka20001 index fetch failed market=%s error=%s", market, type(exc).__name__)
                 result['errors'].append(f"{market}: 키움(ka20001) 지수 조회/검증 실패 ({type(exc).__name__})")
-            time.sleep(.25)
         for market, mt in [('KOSPI', '0'), ('KOSDAQ', '1')]:
             try:
                 result['flows'][market] = parse_spot_flow(
@@ -232,7 +242,6 @@ class MarketBriefingCollector:
             except (ValueError, KeyError, requests.RequestException) as exc:
                 logger.warning("Kiwoom ka10051 spot flow failed market=%s error=%s", market, type(exc).__name__)
                 result['errors'].append(f"{market}: 키움(ka10051) 현물 수급 조회/검증 실패 ({type(exc).__name__})")
-            time.sleep(.25)
         return result
 
 

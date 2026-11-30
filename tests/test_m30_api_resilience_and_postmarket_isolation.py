@@ -1049,6 +1049,155 @@ class TestVerificationGatesA_B_C(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve_session_code(dt, "INTRADAY", "1550")
 
+    def test_23_main_exit_code_and_warning_on_partial_account_synced_briefing_failed(self):
+        """23. main() exits 1 and logs Stage A SUCCESS + Stage B FAILED on PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED; exits 0 on SUCCESS."""
+        import cloud_runner
+
+        partial_res = {
+            "status": "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED",
+            "account_sync_bundle_path": "stockbot-state/bundles/a.zip",
+            "postmarket_1550_synced": True,
+            "error_code": "BRIEFING_CORE_QUOTES_MISSING",
+            "missing_markets": ["QUOTE:KOSDAQ"],
+        }
+        mock_runner = MagicMock()
+        mock_runner.run.return_value = partial_res
+        with patch.object(sys, "argv", ["cloud_runner.py", "--mode", "POSTMARKET", "--bucket", "test-bucket"]):
+            with patch.object(cloud_runner, "CloudRunner", return_value=mock_runner):
+                with self.assertLogs("stock_system", level="ERROR") as cm:
+                    with self.assertRaises(SystemExit) as cm_exit:
+                        cloud_runner.main()
+        self.assertEqual(cm_exit.exception.code, 1)
+        joined = "\n".join(cm.output)
+        self.assertIn("PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED", joined)
+        self.assertIn("account_sync=SUCCESS", joined)
+        self.assertIn("market_briefing=FAILED", joined)
+
+        mock_runner.run.return_value = {"status": "SUCCESS"}
+        with patch.object(sys, "argv", ["cloud_runner.py", "--mode", "POSTMARKET", "--bucket", "test-bucket"]):
+            with patch.object(cloud_runner, "CloudRunner", return_value=mock_runner):
+                with self.assertRaises(SystemExit) as cm_ok:
+                    cloud_runner.main()
+        self.assertEqual(cm_ok.exception.code, 0)
+
+    def test_24_stage_status_persists_to_gcs_and_cloud_logging_without_masking_errors(self):
+        """24. stage_status persists to GCS and Cloud Logging across Stage A/B/C failures without leaking secrets or masking primary errors."""
+        with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
+            runner0 = self._new_briefing_runner()
+            gen0 = self._seed_intraday_1335_bundle(runner0)
+
+        stage_blob = self.client.bucket("test-bucket").blob("stockbot-state/stage_status/20261130_POSTMARKET_1550.json")
+
+        # 1) Stage A fails AND GCS stage_status upload also fails -> primary error preserved, secrets redacted, STAGE_STATUS_JSON logged
+        real_blob_cls = _MockBlob
+        orig_upload = real_blob_cls.upload_from_string
+
+        def failing_stage_upload(blob_self, data, *args, **kwargs):
+            if "stage_status/" in blob_self.name:
+                raise RuntimeError("STAGE_STATUS_GCS_DOWN")
+            return orig_upload(blob_self, data, *args, **kwargs)
+
+        with patch.object(_MockBlob, "upload_from_string", side_effect=failing_stage_upload, autospec=True):
+            with self.assertLogs("stock_system", level="ERROR") as cm_a:
+                with self.assertRaises(ValueError) as err_a:
+                    self._run_live_wired_runner(
+                        positions=ValueError("bad account token=SECRET123 Bearer SECRET_TOK_999"),
+                        snapshot=self._valid_snapshot(),
+                    )
+        self.assertIn("bad account", str(err_a.exception))
+        log_a = "\n".join(cm_a.output)
+        self.assertIn("STAGE_STATUS_JSON", log_a)
+        self.assertNotIn("SECRET123", log_a)
+        self.assertNotIn("SECRET_TOK_999", log_a)
+
+        # 2) Stage B fails -> GCS durable stage_status blob records Stage A SUCCESS + Stage B FAILED
+        bad_snap = {"quotes": {}, "flows": {}, "errors": ["KOSPI: 키움(ka20001) 실패 token=MY_SEC"]}
+        with self.assertLogs("stock_system", level="ERROR") as cm_b:
+            res_b_runner, res_b = self._run_live_wired_runner(positions=self._valid_positions(), snapshot=bad_snap)
+        self.assertEqual(res_b["status"], "PARTIAL_ACCOUNT_SYNCED_BRIEFING_FAILED")
+        self.assertTrue(stage_blob.exists())
+        doc_b = json.loads(stage_blob.download_as_bytes().decode("utf-8"))
+        self.assertEqual(doc_b["event"], "STOCKBOT_STAGE_STATUS")
+        self.assertEqual(doc_b["stages"], {"account_sync": "SUCCESS", "market_quotes": "FAILED", "briefing": "SKIPPED"})
+        self.assertNotIn("MY_SEC", json.dumps(doc_b))
+        self.assertTrue(any("STAGE_STATUS_JSON" in ln for ln in cm_b.output))
+
+        # 3) Stage C fails (SMTP_DOWN) -> GCS durable stage_status blob records Stage C FAILED
+        with self.assertLogs("stock_system", level="ERROR"):
+            with self.assertRaises(RuntimeError):
+                self._run_live_wired_runner(positions=self._valid_positions(), snapshot=self._valid_snapshot(), send_ok=False)
+        doc_c = json.loads(stage_blob.download_as_bytes().decode("utf-8"))
+        self.assertEqual(doc_c["stages"], {"account_sync": "SUCCESS", "market_quotes": "SUCCESS", "briefing": "FAILED"})
+        self.assertEqual(doc_c["failure_stage"], "BRIEFING_DISPATCH")
+
+    def test_25_kiwoom_briefing_pacing_enforces_034s_across_ka20001_ka10051_and_pagination(self):
+        """25. MarketBriefingCollector paces every ka20001, ka10051, and paginated call at >= 0.34s (<= 3 req/s)."""
+        from src.notifications.market_briefing_data import KIWOOM_MIN_INTERVAL_SEC, MarketBriefingCollector
+
+        self.assertGreaterEqual(KIWOOM_MIN_INTERVAL_SEC, 0.34)
+        src_text = (BASE_DIR / "src" / "notifications" / "market_briefing_data.py").read_text(encoding="utf-8")
+        self.assertNotIn("time.sleep(.25)", src_text)
+
+        clock_now = [100.0]
+        sleeps = []
+        call_times = []
+
+        def fake_monotonic():
+            return clock_now[0]
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            clock_now[0] += sec
+
+        index_bodies = {
+            ("0", "001"): {"return_code": "0", "cur_prc": "2500.00", "pred_pre": "12.50", "pred_pre_sig": "2", "flu_rt": "0.50", "inds_cur_prc_tm": [{"tm_n": "153000", "cur_prc_n": "2500.00"}]},
+            ("1", "101"): {"return_code": "0", "cur_prc": "720.00", "pred_pre": "3.20", "pred_pre_sig": "2", "flu_rt": "0.45", "inds_cur_prc_tm": [{"tm_n": "153000", "cur_prc_n": "720.00"}]},
+            ("2", "201"): {"return_code": "0", "cur_prc": "330.00", "pred_pre": "1.50", "pred_pre_sig": "2", "flu_rt": "0.46", "inds_cur_prc_tm": [{"tm_n": "153000", "cur_prc_n": "330.00"}]},
+        }
+
+        def fake_post(url, **kwargs):
+            call_times.append(clock_now[0])
+            clock_now[0] += 0.05  # Simulate fast HTTP round-trip < 0.34s
+            headers = kwargs.get("headers") or {}
+            body = kwargs.get("json") or {}
+            api_id = headers.get("api-id")
+            resp = MagicMock()
+            resp.status_code = 200
+            if api_id == "ka20001":
+                resp.headers = {"cont-yn": "N"}
+                resp.json.return_value = index_bodies[(body["mrkt_tp"], body["inds_cd"])]
+            elif api_id == "ka10051" and body["mrkt_tp"] == "0" and headers.get("cont-yn") == "N":
+                resp.headers = {"cont-yn": "Y", "next-key": "PAGE_2"}
+                resp.json.return_value = {"return_code": "0", "inds_netprps": [{"inds_cd": "999", "frgnr_netprps": "0", "orgn_netprps": "0"}]}
+            elif api_id == "ka10051" and body["mrkt_tp"] == "0":
+                resp.headers = {"cont-yn": "N"}
+                resp.json.return_value = {"return_code": "0", "inds_netprps": [{"inds_cd": "001", "frgnr_netprps": "100", "orgn_netprps": "50", "ind_netprps": "-150"}]}
+            else:
+                resp.headers = {"cont-yn": "N"}
+                resp.json.return_value = {"return_code": "0", "inds_netprps": [{"inds_cd": "101", "frgnr_netprps": "20", "orgn_netprps": "10", "ind_netprps": "-30"}]}
+            return resp
+
+        kiwoom = MagicMock()
+        kiwoom.access_token = "LIVE_MOCK_KW"
+        http = MagicMock()
+        http.post.side_effect = fake_post
+
+        collector = MarketBriefingCollector(
+            kiwoom,
+            session=http,
+            clock=lambda: datetime.fromisoformat("2026-11-30T15:50:15+09:00"),
+            monotonic=fake_monotonic,
+        )
+        with patch("src.notifications.market_briefing_data.time.sleep", side_effect=fake_sleep):
+            snap = collector.collect("2026-11-30T15:50:10+09:00", "1550")
+
+        self.assertEqual(snap["errors"], [])
+        self.assertEqual(len(call_times), 6)  # 3 indices + 2 KOSPI flow pages + 1 KOSDAQ flow page
+        self.assertEqual(len(sleeps), 5)
+        deltas = [call_times[i + 1] - call_times[i] for i in range(len(call_times) - 1)]
+        for delta in deltas:
+            self.assertGreaterEqual(delta, 0.34 - 1e-9)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
