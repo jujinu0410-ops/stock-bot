@@ -1,6 +1,7 @@
 import socket
 import time
 import threading
+from datetime import datetime, timezone, timedelta
 import requests
 import urllib3
 from typing import Dict, Any, List, Optional
@@ -301,7 +302,14 @@ class KiwoomAPIClient:
                     "fallback_used": fallback_used,
                     "current_price_source": cur_price_source,
                     "total_invested": inv_amt,
-                    "eval_pnl_pct": pnl_rt
+                    "eval_pnl_pct": pnl_rt,
+                    "account_eval_pnl_amount": item.get("evltv_prft"),
+                    "account_eval_pnl_pct": item.get("prft_rt"),
+                    "account_eval_amount": item.get("evlt_amt"),
+                    "account_purchase_amount": item.get("pur_amt"),
+                    "account_fees": item.get("sum_cmsn"),
+                    "account_tax": item.get("tax"),
+                    "account_queried_at": datetime.now(timezone(timedelta(hours=9))).isoformat(),
                 })
 
             all_collected_positions.extend(page_positions)

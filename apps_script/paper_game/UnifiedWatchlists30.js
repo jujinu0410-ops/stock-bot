@@ -1125,6 +1125,18 @@ function umSaveEtfDiagnostics_M30(control,audit,now,expected) {
   control.getRange('H2').setNumberFormat('yyyy-mm-dd hh:mm:ss');
   return {status:healthy?'OK':'MISSING_ETF',details:d};
 }
+function umErrorSummary_M30(auditRows) {
+  const errRows=(auditRows||[]).filter(r=>r[3]==='ERROR');
+  if(!errRows.length)return '';
+  const counts={},samples=[],seenTickers=new Set();
+  errRows.forEach(function(r){
+    const reason=String(r[6]||'UNKNOWN').split('|')[0].slice(0,40)||'UNKNOWN';
+    counts[reason]=(counts[reason]||0)+1;
+    if(!seenTickers.has(r[1])&&samples.length<8){seenTickers.add(r[1]);samples.push(r[1]);}
+  });
+  const top=Object.keys(counts).sort((a,b)=>counts[b]-counts[a]).slice(0,3).map(k=>k+':'+counts[k]).join(',');
+  return ' ['+top+(samples.length?' | 예: '+samples.join(','):'')+']';
+}
 function umNotifyFailure_M30(err,props,now) {
   const last=Number(props.getProperty('UM2_LAST_ERROR_MAIL')||0);
   if(now.getTime()-last<3600000)return;
@@ -1169,7 +1181,7 @@ function umP0Fetch_M30(requests) {
  * silently produce a buy signal. Quota breaker and retry queue remain intact.
  */
 function umP0BatchFetch_M30(requests) {
-  const groups=[],out=requests.map(()=>({response:null,error:'NOT_ATTEMPTED'}));
+  const groups=[],out=requests.map(()=>({response:null,error:'NOT_ATTEMPTED',status:0,retryable:true}));
   for(let start=0;start<requests.length;start+=UM30.GROUP_SIZE) {
     const members=requests.slice(start,start+UM30.GROUP_SIZE);
     const first=members[0];
@@ -1184,16 +1196,19 @@ function umP0BatchFetch_M30(requests) {
   const fetched=umP0Fetch_M30(groups.map(g=>g.request));
   groups.forEach(function(g,idx) {
     const packet=fetched.results[idx]||{},response=packet.response;
-    let payload=null,reason=packet.error||'';
+    let payload=null,reason=packet.error||'',batchCode=0;
     try{
-      if(response&&response.getResponseCode()===200)
-        payload=JSON.parse(response.getContentText());
-      else if(response)reason='BATCH_HTTP_'+response.getResponseCode();
+      if(response){
+        batchCode=response.getResponseCode();
+        if(batchCode===200)payload=JSON.parse(response.getContentText());
+        else reason='BATCH_HTTP_'+batchCode;
+      }
     }catch(e){reason='BATCH_INVALID_JSON';}
     if(!payload||payload.ok!==true||payload.engine_version!==UM30.VERSION||
        !Array.isArray(payload.results)||payload.results.length!==g.requests.length) {
+      const batchRetryable=!(batchCode>=400&&batchCode<500&&batchCode!==429);
       for(let j=0;j<g.requests.length;j++)
-        out[g.start+j]={response:null,error:reason||'BATCH_PROTOCOL_INVALID'};
+        out[g.start+j]={response:null,error:reason||'BATCH_PROTOCOL_INVALID',status:batchCode,retryable:batchRetryable};
       return;
     }
     for(let j=0;j<g.requests.length;j++) {
@@ -1201,15 +1216,18 @@ function umP0BatchFetch_M30(requests) {
       const got=payload.results[j],code=Number(got&&got.status);
       if(!got||String(got.ticker)!==String(expected)||!isFinite(code)||code!==200||
          !got.result||typeof got.result!=='object') {
-        out[g.start+j]={response:null,error:!got||String(got.ticker)!==String(expected)?
-          'BATCH_TICKER_MISMATCH':String(got.error||'BATCH_ITEM_HTTP_'+code).slice(0,180)};
+        const retryable=(got&&got.retryable===false)?false:
+          !(code===500||(code>=400&&code<500&&code!==429));
+        out[g.start+j]={response:null,status:isFinite(code)?code:0,retryable:retryable,
+          error:!got||String(got.ticker)!==String(expected)?
+            'BATCH_TICKER_MISMATCH':String(got.error||'BATCH_ITEM_HTTP_'+code).slice(0,180)};
         continue;
       }
       const body=JSON.stringify(got.result);
       out[g.start+j]={response:{
         getResponseCode:function(){return 200;},
         getContentText:function(){return body;}
-      },error:''};
+      },error:'',status:200,retryable:false};
     }
   });
   return {results:out,blocked:fetched.blocked};
@@ -1310,7 +1328,9 @@ function umTick5mM30(now) {
         }catch(e){r={};}
         if(code!==200||r.ok!==true||r.engine_version!==UM30.VERSION){
           const reason=packet.error||('HTTP_'+code);
-          failedEntries.push({entry:entry,item:item,reason:reason});
+          const itemCode=Number(packet.status||code||0);
+          const retryable=packet.retryable!==false&&itemCode!==500&&!(itemCode>=400&&itemCode<500&&itemCode!==429);
+          failedEntries.push({entry:entry,item:item,reason:reason,retryable:retryable});
           return;
         }
         try {
@@ -1330,7 +1350,7 @@ function umTick5mM30(now) {
             (r.reasons||[]).join('|'),r.engine_version,(r.events||[]).map(e=>e.key).join('|')]);
         }catch(e){
           const reason='STATE_'+String(e).slice(0,160);
-          failedEntries.push({entry:entry,item:item,reason:reason});
+          failedEntries.push({entry:entry,item:item,reason:reason,retryable:false});
         }
       });
       if(plans.length)allPlans.push.apply(allPlans,plans);
@@ -1344,9 +1364,15 @@ function umTick5mM30(now) {
       }
     }
 
-    // P0-5: Bounded same-slot 1x retry for transient 503 / timeout failures
-    if(!transportBlocked && failedEntries.length>0 && (Date.now()-start+25000<UM30.MAX_RUNTIME)){
-      const retryCandidates=failedEntries.sort(function(a,b){
+    // P0-5: Bounded same-slot 1x retry for retryable transient failures only
+    const retryableByTicker=new Map();
+    failedEntries.forEach(function(cand){
+      if(cand.retryable!==false&&!retryableByTicker.has(cand.item.ticker))
+        retryableByTicker.set(cand.item.ticker,cand);
+    });
+    const retryQueue=Array.from(retryableByTicker.values());
+    if(!transportBlocked && retryQueue.length>0 && (Date.now()-start+25000<UM30.MAX_RUNTIME)){
+      const retryCandidates=retryQueue.sort(function(a,b){
         const rank=e=>e.item.ticker==='069500'?0:umIsPriority_M30(e.item)?1:2;
         return rank(a)-rank(b);
       }).slice(0,12);
@@ -1363,7 +1389,8 @@ function umTick5mM30(now) {
           if(response){code=response.getResponseCode();if(code===200)r=JSON.parse(response.getContentText());}
         }catch(e){r={};}
         if(code!==200||r.ok!==true||r.engine_version!==UM30.VERSION){
-          errors++;scan.retry.add(item.ticker);
+          errors++;
+          if(packet.retryable!==false)scan.retry.add(item.ticker);
           const reason=packet.error||('HTTP_'+code);
           audit.push([now,item.ticker,item.sources.join('+'),'ERROR',false,'',String(reason).slice(0,180),UM30.VERSION,'']);
           return;
@@ -1384,7 +1411,7 @@ function umTick5mM30(now) {
           audit.push([now,item.ticker,item.sources.join('+'),r.stage,r.send_allowed,r.live_price||'',
             (r.reasons||[]).join('|'),r.engine_version,(r.events||[]).map(e=>e.key).join('|')]);
         }catch(e){
-          errors++;scan.retry.add(item.ticker);
+          errors++;
           audit.push([now,item.ticker,item.sources.join('+'),'ERROR',false,'',
             'STATE_'+String(e).slice(0,160),UM30.VERSION,'']);
         }
@@ -1392,14 +1419,16 @@ function umTick5mM30(now) {
       if(retryPlans.length)allPlans.push.apply(allPlans,retryPlans);
       failedEntries.forEach(function(cand){
         if(!retriedSet.has(cand.item.ticker)){
-          errors++;scan.retry.add(cand.item.ticker);
+          errors++;
+          if(cand.retryable!==false)scan.retry.add(cand.item.ticker);
           audit.push([now,cand.item.ticker,cand.item.sources.join('+'),'ERROR',false,'',String(cand.reason).slice(0,180),UM30.VERSION,'']);
         }
       });
       umP0Checkpoint_M30(props,scan,nextCursor);
     } else if(failedEntries.length>0){
       failedEntries.forEach(function(cand){
-        errors++;scan.retry.add(cand.item.ticker);
+        errors++;
+        if(cand.retryable!==false)scan.retry.add(cand.item.ticker);
         audit.push([now,cand.item.ticker,cand.item.sources.join('+'),'ERROR',false,'',String(cand.reason).slice(0,180),UM30.VERSION,'']);
       });
       umP0Checkpoint_M30(props,scan,nextCursor);
@@ -1441,7 +1470,7 @@ function umTick5mM30(now) {
         if(expected>0 && diag.status!=='OK')umNotifyFailure_M30('ETF 평가 누락: '+diag.details.evaluated+'/'+expected,props,now);
       }catch(e){console.error('ETF_DIAGNOSTICS_WRITE_FAILED: '+String(e));}
     }
-    if(errors&&mode==='ACTIVE')umNotifyFailure_M30('API 확인 실패 '+errors+'개 종목',props,now);
+    if(errors&&mode==='ACTIVE')umNotifyFailure_M30('API 확인 실패 '+errors+'개 종목'+umErrorSummary_M30(audit),props,now);
     if(done&&!errors&&mode==='ACTIVE'){
       // Keep original trigger installations through cutover verification.
       // Their entrypoints delegate to umTick5mM30 in ACTIVE and existing slot/lock

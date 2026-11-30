@@ -9,7 +9,7 @@ def is_active(now=None):
 
 def run(args,now=None):
     if not args:raise ValueError('ORIGINAL_ENTRYPOINT_REQUIRED')
-    root=Path('/app/m30') if is_active(now) else Path('/app')
+    root=Path('/app/m30') if (is_active(now) and Path('/app/m30').exists()) else Path('/app')
     if is_active(now):
         engine=os.environ.get('V8_ENGINE_PATH')
         if engine=='/app/v8_engine':os.environ['V8_ENGINE_PATH']='/app/m30/v8_engine'

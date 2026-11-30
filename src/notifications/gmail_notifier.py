@@ -194,6 +194,9 @@ class GmailNotifier:
         recent_alerts: Optional[Dict[str, Any]] = None,
         intraday_holdings: Optional[List[Dict[str, Any]]] = None,
         intraday_db_manager: Any = None,
+        market_briefing: Optional[Dict[str, Any]] = None,
+        market_holdings: Optional[List[Dict[str, Any]]] = None,
+        morning_briefing: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
         환경변수 EMAIL_RENDER_VERSION에 따라 V1 또는 V2 렌더러로 라우팅 (V2 예외 시 V1 Fallback 절대 금지 및 RuntimeError 발생)
@@ -205,6 +208,13 @@ class GmailNotifier:
         if render_ver == "V2":
             self.fallback_occurred = False
             try:
+                if market_briefing is not None:
+                    from src.notifications.market_briefing_data import assert_dispatchable
+                    from src.notifications.mobile_renderer_v2 import generate_market_briefing_html_v2
+                    assert_dispatchable(market_briefing)
+                    if market_holdings is None:
+                        raise ValueError('Verified account holdings required')
+                    return generate_market_briefing_html_v2(market_briefing, market_holdings, disclosures, morning_briefing)
                 if report_session in ("1120", "1335"):
                     from src.notifications.intraday_renderer import generate_intraday_html_report
                     return generate_intraday_html_report(

@@ -54,9 +54,10 @@ COPY main.py cloud_runner.py scan_stock_for_gems.py run_gems_scanner.py m30_job_
 COPY config/ ./config/
 COPY src/ ./src/
 COPY scripts/ ./scripts/
+COPY services/ ./services/
 
-# Ensure non-root permissions
-RUN chown -R stockbot:stockbot /app
+# Unify /app/m30 entrypoint path with /app and ensure non-root permissions
+RUN ln -s /app /app/m30 && chown -R stockbot:stockbot /app
 
 USER stockbot
 
