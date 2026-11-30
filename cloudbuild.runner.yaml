@@ -173,15 +173,13 @@ steps:
       - '-ceu'
       - |
         set -o pipefail
-        IMAGE_URI='asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}'
-
-        docker image inspect --format='{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE_URI" \
+        docker image inspect --format='{{ index .Config.Labels "org.opencontainers.image.revision" }}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}' \
           | grep -Fx '${_GIT_SHA}' >/dev/null
-        docker image inspect --format='{{json .Config.Entrypoint}}' "$IMAGE_URI" \
+        docker image inspect --format='{{json .Config.Entrypoint}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}' \
           | grep -Fx '["python","cloud_runner.py"]' >/dev/null
-        docker image inspect --format='{{.Config.WorkingDir}}' "$IMAGE_URI" \
+        docker image inspect --format='{{.Config.WorkingDir}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}' \
           | grep -Fx '/app' >/dev/null
-        docker image inspect --format='{{.Config.User}}' "$IMAGE_URI" \
+        docker image inspect --format='{{.Config.User}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/stockbot-repo/market-briefing-runner:${_GIT_SHA}' \
           | grep -Fx 'stockbot' >/dev/null
 
         echo "[OK] OCI revision, entrypoint, working directory, and runtime user verified."
