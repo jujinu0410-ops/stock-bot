@@ -1,0 +1,53 @@
+# Dedicated 30m youtube-signal-service Cloud Build configuration.
+# Uses an immutable commit-SHA tag (_TAG) and NEVER writes or overwrites :latest.
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-m30-service'
+    args:
+      - 'build'
+      - '-f'
+      - 'services/Dockerfile.youtube-signal-m30'
+      - '--target'
+      - 'runtime'
+      - '-t'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_IMAGE}:${_TAG}'
+      - '.'
+
+  - name: '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_IMAGE}:${_TAG}'
+    id: 'verify-m30-service-runtime'
+    dir: '/app'
+    env:
+      - 'PYTHONPATH=/app'
+      - 'PYTHONDONTWRITEBYTECODE=1'
+      - 'STOCKBOT_CLOUD_MODE=1'
+      - 'STOCKBOT_STATE_DIR=/tmp/stockbot'
+      - 'STOCKBOT_TEST_MODE=1'
+      - 'TZ=Asia/Seoul'
+    entrypoint: 'python'
+    args:
+      - '-c'
+      - |
+        import flask
+        import gunicorn
+        from services import unified_scan_m30 as m30
+        from services import youtube_signal_service_m30 as svc
+        assert isinstance(svc.app, flask.Flask), "Flask app missing"
+        assert m30.ATR_SIGNAL_FRACTION == 0.6, f"Unexpected ATR_SIGNAL_FRACTION={m30.ATR_SIGNAL_FRACTION}"
+        for fn in ("is_confirmed_rebound", "breakeven_observation", "daily_obv_wma9_status", "apply_daily_vwap9_gate"):
+            assert callable(getattr(m30, fn)), f"Missing callable {fn}"
+        assert hasattr(svc, "RetryingKiwoomSession"), "Missing RetryingKiwoomSession"
+        assert svc._DEFAULT_KIWOOM_MIN_INTERVAL >= 0.34, "Kiwoom interval below 0.34s"
+        assert svc.RetryingKiwoomSession().min_interval >= 0.34, "Session min_interval below 0.34s"
+        print(f"[M30 Service Verify] Flask={flask.__version__} Gunicorn={gunicorn.__version__} ATR={m30.ATR_SIGNAL_FRACTION}")
+
+images:
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_IMAGE}:${_TAG}'
+
+substitutions:
+  _REGION: 'asia-northeast3'
+  _REPOSITORY: 'stockbot-repo'
+  _IMAGE: 'signal-fix-service'
+  _TAG: 'm30-sha-required'
+
+options:
+  logging: CLOUD_LOGGING_ONLY
