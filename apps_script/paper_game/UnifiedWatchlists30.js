@@ -1269,8 +1269,8 @@ function umP0Fetch_M30(requests) {
   for(let i=0;i<out.length;i++) {
     let code=0;
     try {if(out[i].response)code=out[i].response.getResponseCode();}catch(e){out[i]={response:null,error:String(e).slice(0,180)};}
-    if(code===200||code>=400&&code<500&&code!==429)continue;
-    // One bounded retry for 429/5xx or transient connection errors.
+    if(code===200||code===500||(code>=400&&code<500&&code!==429))continue;
+    // One bounded retry for 429/5xx (excluding 500) or transient connection errors.
     try {
       Utilities.sleep(900);
       out[i]={response:UrlFetchApp.fetch(requests[i]),error:''};
@@ -1311,7 +1311,7 @@ function umP0BatchFetch_M30(requests) {
     }catch(e){reason='BATCH_INVALID_JSON';}
     if(!payload||payload.ok!==true||payload.engine_version!==UM30.VERSION||
        !Array.isArray(payload.results)||payload.results.length!==g.requests.length) {
-      const batchRetryable=!(batchCode>=400&&batchCode<500&&batchCode!==429);
+      const batchRetryable=!(batchCode===500||(batchCode>=400&&batchCode<500&&batchCode!==429));
       for(let j=0;j<g.requests.length;j++)
         out[g.start+j]={response:null,error:reason||'BATCH_PROTOCOL_INVALID',status:batchCode,retryable:batchRetryable};
       return;
