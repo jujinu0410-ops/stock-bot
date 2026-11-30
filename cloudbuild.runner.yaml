@@ -38,7 +38,7 @@ steps:
           exit 1
         }
 
-        printf '%s\\n' '${_GIT_SHA}' | grep -Eq '^[0-9a-f]{40}
+        echo '${_GIT_SHA}' | grep -Eq '^[0-9a-f]{40}$' || {
   - name: 'gcr.io/cloud-builders/docker'
     id: 'build-runner-test-image'
     args:
