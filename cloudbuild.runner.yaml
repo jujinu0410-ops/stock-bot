@@ -51,7 +51,7 @@ steps:
           --location=asia-northeast3 \
           --format='value(dockerConfig.immutableTags)')"
 
-        [[ "${IMMUTABLE_TAGS,,}" == "true" ]] || {
+        [[ "$IMMUTABLE_TAGS" == "True" || "$IMMUTABLE_TAGS" == "true" ]] || {
           echo "[FAIL] Artifact Registry repository stockbot-repo must have immutable tags enabled."
           echo "[INFO] This build does not change repository settings."
           exit 1
