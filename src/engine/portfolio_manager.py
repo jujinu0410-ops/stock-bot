@@ -210,11 +210,11 @@ class PortfolioManager:
                     pass
                 return positions
             mock_positions = self.kiwoom._get_mock_account_positions()
-            if mock_positions:
-                mock_positions = validate_live_account_positions(
-                    mock_positions,
-                    require_avg_buy_price=True,
-                )
+            # An empty or malformed fallback must never be interpreted as a sell-all instruction.
+            mock_positions = validate_live_account_positions(
+                mock_positions,
+                require_avg_buy_price=True,
+            )
             self._update_portfolio_in_single_transaction(mock_positions)
             return mock_positions
 
