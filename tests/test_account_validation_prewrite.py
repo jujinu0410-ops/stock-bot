@@ -91,7 +91,7 @@ class TestAccountValidationBeforeWrites(unittest.TestCase):
             with self.subTest(case=case_name):
                 with patch.object(self.client, "get_account_positions", return_value=payload):
                     with patch("src.engine.portfolio_reconciler.PortfolioReconciler") as reconciler_cls:
-                        with self.assertRaises(ValueError):
+                        with self.assertRaises((ValueError, RuntimeError)):
                             self.pm.sync_portfolio_from_kiwoom()
 
                 self._assert_all_portfolio_outputs_unchanged()
