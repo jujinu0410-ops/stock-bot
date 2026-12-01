@@ -310,7 +310,7 @@ class KiwoomAPIClient:
                 raw_code = str(item.get("stk_cd") or "").strip().upper()
                 if raw_code.startswith("A") and len(raw_code) == 7:
                     raw_code = raw_code[1:]
-                if not re.fullmatch(r"\\d{6}|Q\\d{6}", raw_code):
+                if not re.fullmatch(r"\d{6}|Q\d{6}", raw_code):
                     raise RuntimeError(
                         f"[Kiwoom API] INVALID_LIVE_ACCOUNT_POSITIONS: invalid stock_code {raw_code!r} (page {page})"
                     )
