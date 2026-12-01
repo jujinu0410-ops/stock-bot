@@ -348,15 +348,19 @@ class KiwoomAPIClient:
                     allow_signed_price=True,
                     allow_zero=True,
                 )
-                raw_pred_close_decimal = _parse_account_decimal(
-                    item.get("pred_close_pric"),
-                    field="pred_close_price",
-                    stock_code=raw_code,
-                    allow_signed_price=True,
-                    allow_zero=True,
-                )
                 raw_cur_prc_val = int(round(float(raw_cur_prc_decimal)))
-                raw_pred_close_val = int(round(float(raw_pred_close_decimal)))
+                # pred_close_pric is a fallback only; do not reject an unused optional field.
+                if raw_cur_prc_val > 0:
+                    raw_pred_close_val = 0
+                else:
+                    raw_pred_close_decimal = _parse_account_decimal(
+                        item.get("pred_close_pric"),
+                        field="pred_close_price",
+                        stock_code=raw_code,
+                        allow_signed_price=True,
+                        allow_zero=True,
+                    )
+                    raw_pred_close_val = int(round(float(raw_pred_close_decimal)))
                 
                 # raw_balance_price: 키움 cur_prc 원문 파싱 숫자 (0이면 0 그대로 보존)
                 raw_balance_price = raw_cur_prc_val
