@@ -9,6 +9,7 @@ from typing import Any, Dict, List
 
 _STOCK_CODE_PATTERN = re.compile(r"(?:\d{6}|Q\d{6})\Z")
 _INTEGER_FIELDS = {"quantity", "current_price"}
+_SQLITE_INTEGER_MAX = 9_223_372_036_854_775_807
 
 
 def _positive_decimal(raw: Any, *, field: str, code: str) -> Decimal:
@@ -36,10 +37,15 @@ def _positive_decimal(raw: Any, *, field: str, code: str) -> Decimal:
             f"INVALID_LIVE_ACCOUNT_POSITIONS: out-of-range {field} for {code}"
         )
 
-    if field in _INTEGER_FIELDS and value != value.to_integral_value():
-        raise ValueError(
-            f"INVALID_LIVE_ACCOUNT_POSITIONS: non-integer {field} for {code}"
-        )
+    if field in _INTEGER_FIELDS:
+        if value != value.to_integral_value():
+            raise ValueError(
+                f"INVALID_LIVE_ACCOUNT_POSITIONS: non-integer {field} for {code}"
+            )
+        if value > _SQLITE_INTEGER_MAX:
+            raise ValueError(
+                f"INVALID_LIVE_ACCOUNT_POSITIONS: out-of-range {field} for {code}"
+            )
     return value
 
 
