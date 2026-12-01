@@ -30,6 +30,11 @@ FROM base AS test
 ENV STOCKBOT_TEST_MODE=1 \
     STOCKBOT_CLOUD_MODE=1
 
+# Flask is needed by the HTTP-service regression tests only.
+# Keep this dependency out of the production runtime stage.
+COPY requirements-test.txt .
+RUN pip install --no-cache-dir -r requirements-test.txt
+
 # Copy entire application and test suite
 COPY . .
 

@@ -1305,5 +1305,81 @@ class TestVerificationGatesA_B_C(unittest.TestCase):
                 self.assertNotIn(sec, blob_text)
 
 
+
+    def test_27_market_briefing_skips_legacy_full_analysis_and_artifacts(self):
+        """27. MARKET_BRIEFING은 V4 전체 분석, 종목별 정밀조회, SHADOW 유지보수, Excel/CSV 생성을 실행하지 않는다."""
+        import types
+        from src.api.dart_api import DartAPIClient
+        from src.api.real_market_api import RealMarketAPIClient
+        from src.engine.trading_engine import TradingEngine
+        from src.runtime.runtime_scheduler import RuntimeScheduler
+
+        positions = self._valid_positions()
+        snapshot = self._valid_snapshot()
+
+        with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False):
+            seed_runner = self._new_briefing_runner()
+            self._seed_intraday_1335_bundle(seed_runner)
+
+        dart_client = MagicMock(spec=DartAPIClient)
+        dart_client.get_recent_disclosures_briefing.return_value = []
+        legacy_main = types.ModuleType("main")
+        legacy_main.run_post_market_analysis = Mock(name="run_post_market_analysis")
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(sys.modules, {"main": legacy_main}))
+            per_stock_candles = stack.enter_context(
+                patch.object(RealMarketAPIClient, "get_real_daily_candles")
+            )
+            trading_analysis = stack.enter_context(
+                patch.object(TradingEngine, "analyze_stock")
+            )
+            shadow_maintenance = stack.enter_context(
+                patch.object(RuntimeScheduler, "_execute_outcome_maintenance")
+            )
+            excel_export = stack.enter_context(patch.object(pd.DataFrame, "to_excel"))
+            csv_export = stack.enter_context(patch.object(pd.DataFrame, "to_csv"))
+            stack.enter_context(
+                patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING"}, clear=False)
+            )
+            stack.enter_context(
+                patch("src.api.kiwoom_api.KiwoomAPIClient", return_value=MagicMock())
+            )
+            portfolio_cls = stack.enter_context(
+                patch("src.engine.portfolio_manager.PortfolioManager")
+            )
+            portfolio_cls.return_value.sync_portfolio_from_kiwoom.return_value = positions
+            collector_cls = stack.enter_context(
+                patch("src.notifications.market_briefing_data.MarketBriefingCollector")
+            )
+            collector_cls.return_value.collect.return_value = snapshot
+            stack.enter_context(
+                patch("src.api.dart_api.DartAPIClient", return_value=dart_client)
+            )
+            send_email = stack.enter_context(
+                patch("src.notifications.gmail_notifier.GmailNotifier.send_email", return_value=True)
+            )
+
+            runner = self._new_briefing_runner()
+            result = runner.run()
+
+        self.assertEqual(result["status"], "SUCCESS")
+        self.assertTrue(runner.state_adapter.has_dispatch_receipt(runner.run_id))
+        portfolio_cls.return_value.sync_portfolio_from_kiwoom.assert_called_once()
+        collector_cls.return_value.collect.assert_called_once()
+        dart_client.get_recent_disclosures_briefing.assert_called_once_with(
+            positions, target_date="20261130"
+        )
+        send_email.assert_called_once()
+
+        legacy_main.run_post_market_analysis.assert_not_called()
+        per_stock_candles.assert_not_called()
+        trading_analysis.assert_not_called()
+        dart_client.get_financial_statement.assert_not_called()
+        shadow_maintenance.assert_not_called()
+        excel_export.assert_not_called()
+        csv_export.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
