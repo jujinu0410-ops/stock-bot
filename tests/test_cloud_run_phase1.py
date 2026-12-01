@@ -524,15 +524,15 @@ class TestCloudRunPhase1(unittest.TestCase):
                     ) as bundle_upload:
                         with self.assertRaisesRegex(RuntimeError, "INVALID_LIVE_ACCOUNT_POSITIONS"):
                             runner.run_decoupled_briefing_pipeline(
-                            db=self.db,
-                            current_generation=None,
-                            account_sync_fn=lambda _db: manager.sync_portfolio_from_kiwoom(),
-                            market_collect_fn=lambda: {},
-                            market_validate_fn=lambda _snapshot: None,
-                            briefing_build_fn=briefing_builder,
-                            current_manifest=None,
-                            require_avg_buy_price=True,
-                        )
+                                db=self.db,
+                                current_generation=None,
+                                account_sync_fn=lambda _db: manager.sync_portfolio_from_kiwoom(),
+                                market_collect_fn=lambda: {},
+                                market_validate_fn=lambda _snapshot: None,
+                                briefing_build_fn=briefing_builder,
+                                current_manifest=None,
+                                require_avg_buy_price=True,
+                            )
 
         self.assertEqual(
             [dict(row) for row in self.db.execute_query(
