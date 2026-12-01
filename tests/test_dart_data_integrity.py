@@ -1,5 +1,7 @@
+import inspect
 import unittest
 from datetime import datetime
+from unittest.mock import MagicMock, patch
 
 from src.api.dart_account_utils import is_revenue_account
 from src.api.dart_api import DartAPIClient, KST
@@ -152,6 +154,108 @@ class TestDartDataIntegrity(unittest.TestCase):
         self.assertEqual(quarters[0], (2024, "11013", "Q1", "2024-03-31"))
         self.assertEqual(quarters[-1], (2026, "11011", "Q4", "2026-12-31"))
         self.assertEqual(len(quarters), 12)
+
+    def test_lightweight_disclosure_briefing_skips_latest_financial_fallback(self):
+        client = DartAPIClient(api_key="TEST")
+        stock = {"stock_code": "000250", "stock_name": "삼천당제약", "trade_mode": "NORMAL"}
+        with patch.object(client, "get_corp_code", return_value="00123456"), \
+             patch.object(client, "_fetch_financial_target", return_value=None) as targeted, \
+             patch.object(client, "get_financial_statement") as latest_fallback:
+            result = client._generate_disclosure_briefing(
+                "삼천당제약", "000250", "2026년 반기보고서", "20261201000001", "20261201",
+                stock_info=stock,
+                allow_latest_financial_fallback=False,
+            )
+
+        targeted.assert_called_once_with("000250", "00123456", 2026, "11012", is_recent=True)
+        latest_fallback.assert_not_called()
+        self.assertIn("정기보고서 접수", result["impact"])
+        self.assertEqual(result["stock_code"], "000250")
+        self.assertEqual(result["rcept_no"], "20261201000001")
+        self.assertIn("link", result)
+        self.assertIn("summary", result)
+        self.assertIn("guide", result)
+
+    def test_lightweight_disclosure_briefing_keeps_targeted_financial_values(self):
+        client = DartAPIClient(api_key="TEST")
+        stock = {"stock_code": "000250", "stock_name": "삼천당제약", "trade_mode": "NORMAL"}
+        targeted_financials = {
+            "fiscal_year": 2026,
+            "quarter_code": "11012",
+            "revenue": 150_000_000_000,
+            "revenue_yoy": 12.5,
+            "operating_profit": 20_000_000_000,
+            "op_profit_yoy": 18.0,
+        }
+        with patch.object(client, "get_corp_code", return_value="00123456"), \
+             patch.object(client, "_fetch_financial_target", return_value=targeted_financials) as targeted, \
+             patch.object(client, "get_financial_statement") as latest_fallback:
+            result = client._generate_disclosure_briefing(
+                "삼천당제약", "000250", "2026년 반기보고서", "20261201000002", "20261201",
+                stock_info=stock,
+                allow_latest_financial_fallback=False,
+            )
+
+        targeted.assert_called_once_with("000250", "00123456", 2026, "11012", is_recent=True)
+        latest_fallback.assert_not_called()
+        self.assertIn("매출 1,500억원", result["impact"])
+        self.assertIn("영업이익 200억원", result["impact"])
+
+    def test_legacy_disclosure_briefing_keeps_latest_financial_fallback_by_default(self):
+        client = DartAPIClient(api_key="TEST")
+        stock = {"stock_code": "000250", "stock_name": "삼천당제약", "trade_mode": "NORMAL"}
+        latest_financials = {
+            "fiscal_year": 2026,
+            "quarter_code": "11012",
+            "revenue": 150_000_000_000,
+            "revenue_yoy": 12.5,
+            "operating_profit": 20_000_000_000,
+            "op_profit_yoy": 18.0,
+        }
+        with patch.object(client, "get_corp_code", return_value="00123456"), \
+             patch.object(client, "_fetch_financial_target", return_value=None), \
+             patch.object(client, "get_financial_statement", return_value=latest_financials) as latest_fallback:
+            result = client._generate_disclosure_briefing(
+                "삼천당제약", "000250", "2026년 반기보고서", "20261201000003", "20261201",
+                stock_info=stock,
+            )
+
+        latest_fallback.assert_called_once_with("000250")
+        self.assertIn("매출 1,500억원", result["impact"])
+
+    def test_recent_disclosures_briefing_propagates_fallback_policy(self):
+        client = DartAPIClient(api_key="TEST")
+        stock = {"stock_code": "000250", "stock_name": "삼천당제약", "trade_mode": "NORMAL"}
+        response = MagicMock(status_code=200)
+        response.json.return_value = {
+            "status": "000",
+            "list": [{
+                "report_nm": "2026년 반기보고서",
+                "rcept_no": "20261201000004",
+                "rcept_dt": "20261201",
+            }],
+        }
+        with patch.object(client, "get_corp_code", return_value="00123456"), \
+             patch("src.api.dart_api.requests.get", return_value=response), \
+             patch.object(client, "_generate_disclosure_briefing", return_value={"rcept_no": "20261201000004"}) as generate:
+            result = client.get_recent_disclosures_briefing(
+                [stock],
+                target_date="20261201",
+                allow_latest_financial_fallback=False,
+            )
+
+        self.assertEqual(result, [{"rcept_no": "20261201000004"}])
+        generate.assert_called_once_with(
+            "삼천당제약", "000250", "2026년 반기보고서", "20261201000004", "20261201",
+            stock_info=stock,
+            allow_latest_financial_fallback=False,
+        )
+
+    def test_cloud_runner_disables_latest_financial_fallback_for_market_briefing(self):
+        from cloud_runner import CloudRunner
+
+        source = inspect.getsource(CloudRunner._run_market_briefing_decoupled)
+        self.assertIn("allow_latest_financial_fallback=False", source)
 
 
 if __name__ == "__main__":

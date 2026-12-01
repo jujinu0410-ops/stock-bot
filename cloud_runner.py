@@ -864,6 +864,7 @@ class CloudRunner:
                 disclosures = DartAPIClient().get_recent_disclosures_briefing(
                     positions,
                     target_date=self.kst_now.strftime("%Y%m%d"),
+                    allow_latest_financial_fallback=False,
                 )
             except Exception as exc:
                 logger.warning("[CloudRunner MARKET_BRIEFING] DART disclosures skipped: %s", exc)

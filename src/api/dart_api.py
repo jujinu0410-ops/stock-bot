@@ -492,10 +492,16 @@ class DartAPIClient:
             "sanity_reason": reason,
         }
 
-    def get_recent_disclosures_briefing(self, stock_list: List[Dict[str, Any]], target_date: Optional[str] = None) -> List[Dict[str, Any]]:
+    def get_recent_disclosures_briefing(
+        self,
+        stock_list: List[Dict[str, Any]],
+        target_date: Optional[str] = None,
+        allow_latest_financial_fallback: bool = True,
+    ) -> List[Dict[str, Any]]:
         """
-        보유 종목(stock_list)에 대하여 당일(또는 지정일) 발생한 주요 DART 공시를 수집하고,
-        공시 요약, 시장 의미 및 투자 대응 가이드(1~3줄) 브리핑 데이터를 생성합니다.
+        보유 종목(stock_list)의 주요 DART 공시와 메일 표시용 브리핑 데이터를 수집합니다.
+        allow_latest_financial_fallback=False이면 특정 공시의 재무 조회만 수행하고,
+        다른 최신 보고서를 순회하는 광범위한 재무 fallback은 생략합니다.
         """
         if not self.is_valid_key() or not stock_list:
             return []
@@ -544,7 +550,15 @@ class DartAPIClient:
                                 continue
                             seen_rcept_nos.add(r_no)
 
-                            briefing = self._generate_disclosure_briefing(name, code, r_nm, r_no, r_dt, stock_info=stock)
+                            briefing = self._generate_disclosure_briefing(
+                                name,
+                                code,
+                                r_nm,
+                                r_no,
+                                r_dt,
+                                stock_info=stock,
+                                allow_latest_financial_fallback=allow_latest_financial_fallback,
+                            )
                             disclosures.append(briefing)
             except Exception as e:
                 logger.warning(f"[DART API] {name}({code}) 공시 검색 중 오류: {e}")
@@ -552,8 +566,17 @@ class DartAPIClient:
         logger.info(f"[DART API] {target_date} 보유 종목 주요 DART 공시 {len(disclosures)}건 추출 완료")
         return disclosures
 
-    def _generate_disclosure_briefing(self, name: str, code: str, report_nm: str, rcept_no: str, rcept_dt: str, stock_info: Dict[str, Any] = None) -> Dict[str, Any]:
-        """개별 공시 항목에 대한 맞춤형 실적 수치 기반 호재/중립/악재 브리핑 생성"""
+    def _generate_disclosure_briefing(
+        self,
+        name: str,
+        code: str,
+        report_nm: str,
+        rcept_no: str,
+        rcept_dt: str,
+        stock_info: Dict[str, Any] = None,
+        allow_latest_financial_fallback: bool = True,
+    ) -> Dict[str, Any]:
+        """개별 공시 브리핑을 생성하되, 선택적으로 최신 보고서 전체 탐색 fallback을 허용한다."""
         link = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcept_no}"
 
         if any(k in report_nm for k in ["반기보고서", "분기보고서", "사업보고서"]):
@@ -577,7 +600,8 @@ class DartAPIClient:
             corp_code = self.get_corp_code(code)
             try:
                 fin = self._fetch_financial_target(code, corp_code, q_yr, q_code, is_recent=True)
-                if not fin or fin.get("revenue", 0) == 0:
+                # Runner keeps report-matched figures but skips a broad search across unrelated report periods.
+                if allow_latest_financial_fallback and (not fin or fin.get("revenue", 0) == 0):
                     fin = self.get_financial_statement(code)
             except Exception:
                 fin = None
