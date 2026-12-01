@@ -26,16 +26,15 @@ def _positive_decimal(raw: Any, *, field: str, code: str) -> Decimal:
             f"INVALID_LIVE_ACCOUNT_POSITIONS: non-positive {field} for {code}"
         )
     try:
-        if not math.isfinite(float(value)):
-            raise ValueError(
-                f"INVALID_LIVE_ACCOUNT_POSITIONS: out-of-range {field} for {code}"
-            )
+        float_value = float(value)
     except (OverflowError, ValueError) as exc:
-        if isinstance(exc, ValueError) and str(exc).startswith("INVALID_LIVE_ACCOUNT_POSITIONS"):
-            raise
         raise ValueError(
             f"INVALID_LIVE_ACCOUNT_POSITIONS: out-of-range {field} for {code}"
         ) from exc
+    if not math.isfinite(float_value):
+        raise ValueError(
+            f"INVALID_LIVE_ACCOUNT_POSITIONS: out-of-range {field} for {code}"
+        )
 
     if field in _INTEGER_FIELDS and value != value.to_integral_value():
         raise ValueError(
