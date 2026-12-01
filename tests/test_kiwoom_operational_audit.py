@@ -67,6 +67,21 @@ class TestKiwoomOperationalAudit(unittest.TestCase):
         self.mock_json_dump = self.patcher_json_dump.start()
         self.addCleanup(self.patcher_json_dump.stop)
 
+        # Keep this PortfolioManager/API test suite fully offline and independent
+        # from the user's Google Sheets credentials or live market-data providers.
+        self.patcher_reconcile = patch(
+            "src.engine.portfolio_reconciler.PortfolioReconciler.reconcile",
+            return_value={"sync_status": "SUCCESS"},
+        )
+        self.patcher_reconcile.start()
+        self.addCleanup(self.patcher_reconcile.stop)
+        self.patcher_real_daily = patch(
+            "src.api.real_market_api.RealMarketAPIClient.get_real_daily_candles",
+            return_value=[],
+        )
+        self.patcher_real_daily.start()
+        self.addCleanup(self.patcher_real_daily.stop)
+
         self.db.execute_non_query("DELETE FROM portfolio_positions")
         self.db.execute_non_query("DELETE FROM stock_info")
         self.client = KiwoomAPIClient(
@@ -352,7 +367,8 @@ class TestKiwoomOperationalAudit(unittest.TestCase):
         many_resps = []
         for p in range(1, 23):
             r = MagicMock(status_code=200, headers={"cont-yn": "Y", "next-key": f"UNIQUE_KEY_{p}"})
-            r.json.return_value = {"acnt_evlt_remn_indv_tot": [{"stk_cd": f"A96000{p % 10}", "stk_nm": f"종목_{p}", "rmnd_qty": "10", "pur_pric": "1000", "cur_prc": "1000", "pur_amt": "10000", "prft_rt": "0.0"}]}
+            # Unique valid codes ensure the MAX_PAGES guard is reached before duplicate-code validation.
+            r.json.return_value = {"acnt_evlt_remn_indv_tot": [{"stk_cd": f"A{960000 + p:06d}", "stk_nm": f"종목_{p}", "rmnd_qty": "10", "pur_pric": "1000", "cur_prc": "1000", "pur_amt": "10000", "prft_rt": "0.0"}]}
             many_resps.append(r)
 
         with patch("requests.post", side_effect=many_resps):

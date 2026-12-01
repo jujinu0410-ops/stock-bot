@@ -505,6 +505,8 @@ class TestCloudRunPhase1(unittest.TestCase):
         invalid_raw_response.headers = {"cont-yn": "N", "next-key": ""}
         client.RETRY_DELAYS = [0]
 
+        # This test pins a MARKET_BRIEFING session, so enable that profile explicitly.
+        os.environ["STOCKBOT_REPORT_PROFILE"] = "MARKET_BRIEFING"
         runner = CloudRunner(
             report_mode="INTRADAY",
             bucket_name="test-bucket",
