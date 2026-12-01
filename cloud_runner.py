@@ -364,7 +364,12 @@ class CloudRunner:
             html_content=html_content,
             attachments=attachments,
         )
-        if not sent_success and os.getenv("STOCKBOT_TEST_MODE") != "1":
+        # The isolated test suite suppresses delivery failures by default, but an
+        # explicit legacy V4 regression run must exercise production failure semantics.
+        if not sent_success and (
+            os.getenv("STOCKBOT_TEST_MODE") != "1"
+            or os.getenv("STOCKBOT_ALLOW_LEGACY_V4_TESTS") == "1"
+        ):
             raise RuntimeError(
                 f"Gmail dispatch failed for {run_id} to {notifier.recipient_email}"
             )
