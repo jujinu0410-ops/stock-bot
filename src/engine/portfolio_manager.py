@@ -10,6 +10,7 @@ from config.settings import ATR_CONFIG, ATR_ENGINE_VERSION
 from src.database.db_manager import DatabaseManager
 from src.utils.logger import logger
 from src.api.kiwoom_api import KiwoomAPIClient
+from src.engine.account_validation import validate_live_account_positions
 from src.analysis.technical_analysis import TechnicalAnalysis, adjust_krx_tick_size, calculate_wilder_atr
 
 def safe_float(val, default: float = 0.0) -> float:
@@ -159,6 +160,11 @@ class PortfolioManager:
                 logger.critical("[PortfolioManager] 🛑 [운영 Fallback 금지] 실계좌 응답이 비정상적으로 빈 목록이거나 수집에 실패했습니다. DB 수정 및 발송을 중단합니다.")
                 raise RuntimeError("실계좌 응답이 비정상적으로 빈 목록이거나 키움 API 연동 실패 (운영 Fallback 금지)")
             
+            # Validate the complete account payload before DB, Sheets, or JSON side effects.
+            positions = validate_live_account_positions(
+                positions,
+                require_avg_buy_price=True,
+            )
             logger.info(f"[PortfolioManager] 🔥 키움 REST API 실계좌 연동 성공! (실제 보유: {len(positions)}개 종목)")
             
             # DB 단일 트랜잭션 갱신 (실패 시 롤백 및 기존 DB 보존)
@@ -191,6 +197,10 @@ class PortfolioManager:
             # 로컬 테스트/Mock 모드 (CI가 아니고 API키 미설정)
             logger.info("[PortfolioManager] 로컬 테스트 환경: mock/json 잔고 데이터 사용")
             if positions and len(positions) > 0:
+                positions = validate_live_account_positions(
+                    positions,
+                    require_avg_buy_price=True,
+                )
                 self._update_portfolio_in_single_transaction(positions)
                 try:
                     from src.engine.portfolio_reconciler import PortfolioReconciler
@@ -200,6 +210,11 @@ class PortfolioManager:
                     pass
                 return positions
             mock_positions = self.kiwoom._get_mock_account_positions()
+            if mock_positions:
+                mock_positions = validate_live_account_positions(
+                    mock_positions,
+                    require_avg_buy_price=True,
+                )
             self._update_portfolio_in_single_transaction(mock_positions)
             return mock_positions
 
