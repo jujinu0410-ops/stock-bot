@@ -78,6 +78,7 @@ class TestAccountValidationBeforeWrites(unittest.TestCase):
             ("zero_quantity", [{**valid, "quantity": 0}]),
             ("negative_quantity", [{**valid, "quantity": -100}]),
             ("fractional_quantity", [{**valid, "quantity": 10.5}]),
+            ("out_of_range_quantity", [{**valid, "quantity": 10**30}]),
             ("zero_avg_buy_price", [{**valid, "avg_buy_price": 0}]),
             ("non_finite_avg_buy_price", [{**valid, "avg_buy_price": float("nan")}]),
             ("zero_current_price", [{**valid, "current_price": 0}]),
