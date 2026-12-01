@@ -490,13 +490,20 @@ class TestCloudRunPhase1(unittest.TestCase):
             )
         ]
         holdings_before = self.holdings_path.read_bytes()
-        invalid_positions = [{
-            "stock_code": "000490",
-            "stock_name": "대동",
-            "quantity": 0,
-            "avg_buy_price": 8000.0,
-            "current_price": 8050,
-        }]
+        invalid_raw_response = MagicMock()
+        invalid_raw_response.status_code = 200
+        invalid_raw_response.json.return_value = {
+            "acnt_evlt_remn_indv_tot": [{
+                "stk_cd": "A000490",
+                "stk_nm": "대동",
+                "rmnd_qty": "0",
+                "pur_pric": "8000",
+                "cur_prc": "8050",
+                "pred_close_pric": "8000",
+            }]
+        }
+        invalid_raw_response.headers = {"cont-yn": "N", "next-key": ""}
+        client.RETRY_DELAYS = [0]
 
         runner = CloudRunner(
             report_mode="INTRADAY",
@@ -507,15 +514,16 @@ class TestCloudRunPhase1(unittest.TestCase):
             report_session="0935",
         )
         briefing_builder = MagicMock()
-        with patch.object(client, "get_account_positions", return_value=invalid_positions):
-            with patch("src.engine.portfolio_reconciler.PortfolioReconciler") as reconciler_cls:
-                with patch.object(
-                    runner.state_adapter,
-                    "create_and_upload_bundle",
-                    wraps=runner.state_adapter.create_and_upload_bundle,
-                ) as bundle_upload:
-                    with self.assertRaisesRegex(ValueError, "INVALID_LIVE_ACCOUNT_POSITIONS"):
-                        runner.run_decoupled_briefing_pipeline(
+        with patch("src.api.kiwoom_api._wait_for_kiwoom_account_tr"):
+            with patch("src.api.kiwoom_api.requests.post", return_value=invalid_raw_response):
+                with patch("src.engine.portfolio_reconciler.PortfolioReconciler") as reconciler_cls:
+                    with patch.object(
+                        runner.state_adapter,
+                        "create_and_upload_bundle",
+                        wraps=runner.state_adapter.create_and_upload_bundle,
+                    ) as bundle_upload:
+                        with self.assertRaisesRegex(RuntimeError, "INVALID_LIVE_ACCOUNT_POSITIONS"):
+                            runner.run_decoupled_briefing_pipeline(
                             db=self.db,
                             current_generation=None,
                             account_sync_fn=lambda _db: manager.sync_portfolio_from_kiwoom(),
