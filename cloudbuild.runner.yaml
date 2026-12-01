@@ -91,8 +91,12 @@ steps:
         import re
         import subprocess
         import sys
+        from unittest.mock import MagicMock
 
         from cloud_runner import CloudRunner, build_parser
+
+        node_version = subprocess.check_output(["node", "--version"], text=True).strip()
+        assert node_version.startswith("v"), node_version
 
         def assert_no_kis_runtime_refs():
             roots = [
@@ -120,6 +124,30 @@ steps:
             "_write_stage_status",
         ):
             assert callable(getattr(CloudRunner, method, None)), f"Missing Runner method: {method}"
+
+        # Test-mode alone must not unlock the legacy V4 intraday/postmarket path.
+        saved_env = os.environ.copy()
+        try:
+            os.environ["STOCKBOT_TEST_MODE"] = "1"
+            os.environ.pop("STOCKBOT_REPORT_PROFILE", None)
+            os.environ.pop("STOCKBOT_ALLOW_LEGACY_V4_TESTS", None)
+            for mode in ("INTRADAY", "POSTMARKET"):
+                probe_runner = CloudRunner.__new__(CloudRunner)
+                probe_runner.report_mode = mode
+                probe_runner.force = False
+                probe_runner.dispatch_id = "RUNNER_PREFLIGHT"
+                probe_runner.state_dir = pathlib.Path("/tmp/stockbot")
+                probe_db = MagicMock()
+                probe_db.is_dispatch_already_sent.return_value = False
+                try:
+                    probe_runner._run_fresh({}, None, probe_db)
+                except RuntimeError as exc:
+                    assert "MARKET_BRIEFING_PROFILE_REQUIRED" in str(exc), str(exc)
+                else:
+                    raise AssertionError(f"{mode} fell through to legacy V4 without MARKET_BRIEFING")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
 
         actions = {action.dest: action for action in build_parser()._actions}
         assert set(actions["mode"].choices) >= {"INTRADAY", "POSTMARKET"}
@@ -178,7 +206,7 @@ steps:
       - 'scripts/run_tests_isolated.py'
 
   # 5. Build the lean runtime image only after smoke and full regression pass.
-  #    No Dockerfile modification is needed; OCI labels are applied at build time.
+  #    Test-only Node/Flask dependencies stay in the test stage; OCI labels are applied here.
   - name: 'gcr.io/cloud-builders/docker'
     id: 'build-runner-runtime-image'
     args:
@@ -239,10 +267,17 @@ steps:
         import os
         import pathlib
         import re
+        import shutil
         import subprocess
         import sys
+        from unittest.mock import MagicMock
 
         from cloud_runner import CloudRunner, build_parser
+
+        assert os.getenv("STOCKBOT_ALLOW_LEGACY_V4_TESTS") is None, "Test-only V4 opt-in must not be baked into runtime"
+        assert shutil.which("node") is None, "Node.js must remain test-stage-only"
+        import importlib.util
+        assert importlib.util.find_spec("flask") is None, "Flask must remain test-stage-only"
 
         app = pathlib.Path("/app").resolve()
         m30 = pathlib.Path("/app/m30")
@@ -275,6 +310,31 @@ steps:
             "_write_stage_status",
         ):
             assert callable(getattr(CloudRunner, method, None)), f"Missing Runner method: {method}"
+
+        # Even with STOCKBOT_TEST_MODE=1, the runtime image must fail closed when
+        # MARKET_BRIEFING is absent unless the separate test-only opt-in is present.
+        saved_env = os.environ.copy()
+        try:
+            os.environ["STOCKBOT_TEST_MODE"] = "1"
+            os.environ.pop("STOCKBOT_REPORT_PROFILE", None)
+            os.environ.pop("STOCKBOT_ALLOW_LEGACY_V4_TESTS", None)
+            for mode in ("INTRADAY", "POSTMARKET"):
+                probe_runner = CloudRunner.__new__(CloudRunner)
+                probe_runner.report_mode = mode
+                probe_runner.force = False
+                probe_runner.dispatch_id = "RUNTIME_PREFLIGHT"
+                probe_runner.state_dir = pathlib.Path("/tmp/stockbot")
+                probe_db = MagicMock()
+                probe_db.is_dispatch_already_sent.return_value = False
+                try:
+                    probe_runner._run_fresh({}, None, probe_db)
+                except RuntimeError as exc:
+                    assert "MARKET_BRIEFING_PROFILE_REQUIRED" in str(exc), str(exc)
+                else:
+                    raise AssertionError(f"{mode} fell through to legacy V4 without MARKET_BRIEFING")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
 
         actions = {action.dest: action for action in build_parser()._actions}
         assert set(actions["mode"].choices) >= {"INTRADAY", "POSTMARKET"}

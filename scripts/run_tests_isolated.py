@@ -71,6 +71,8 @@ def main():
     # 2. 테스트 실행 (STOCKBOT_TEST_MODE=1)
     env = os.environ.copy()
     env["STOCKBOT_TEST_MODE"] = "1"
+    env["STOCKBOT_ALLOW_LEGACY_V4_TESTS"] = "1"
+    env.pop("STOCKBOT_REPORT_PROFILE", None)
     env["KIWOOM_USE_MOCK"] = "True"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     # The bundled document/test runtime intentionally excludes optional live

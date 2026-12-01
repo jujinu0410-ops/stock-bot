@@ -996,9 +996,36 @@ class CloudRunner:
 
         from src.notifications.market_briefing_data import enabled as briefing_enabled
 
-        if briefing_enabled() and self.report_mode in ("INTRADAY", "POSTMARKET"):
-            return self._run_market_briefing_decoupled(manifest, current_generation, db)
+        if self.report_mode in ("INTRADAY", "POSTMARKET"):
+            if briefing_enabled():
+                logger.info(
+                    "[CloudRunner] MARKET_BRIEFING profile confirmed; "
+                    "using Stage A/B/C only (legacy V4 scan disabled)."
+                )
+                return self._run_market_briefing_decoupled(manifest, current_generation, db)
 
+            legacy_v4_test_only = (
+                os.getenv("STOCKBOT_TEST_MODE") == "1"
+                and os.getenv("STOCKBOT_ALLOW_LEGACY_V4_TESTS") == "1"
+            )
+            if not legacy_v4_test_only:
+                raise RuntimeError(
+                    "MARKET_BRIEFING_PROFILE_REQUIRED: "
+                    f"{self.report_mode} is a briefing-only Cloud Run mode. "
+                    "Set STOCKBOT_REPORT_PROFILE=MARKET_BRIEFING. "
+                    "Legacy V4 intraday/postmarket execution is disabled."
+                )
+            logger.warning(
+                "[CloudRunner TEST ONLY] Explicit legacy V4 regression path enabled; "
+                "this path requires both STOCKBOT_TEST_MODE=1 and STOCKBOT_ALLOW_LEGACY_V4_TESTS=1."
+            )
+        else:
+            raise RuntimeError(
+                f"UNSUPPORTED_FRESH_REPORT_MODE: {self.report_mode!r}; "
+                "SHADOW_SCAN must use its dedicated runner path."
+            )
+
+        # This legacy V4 branch is reachable only with the explicit test-only opt-in.
         from main import run_post_market_analysis
 
         logger.info(f"[CloudRunner FRESH] Executing V4 analysis ({self.report_mode})...")
