@@ -460,6 +460,96 @@ class TestCloudRunPhase1(unittest.TestCase):
                                     mock_briefing.assert_not_called()
                                     mock_v4.assert_not_called()
 
+    def test_stage_a_invalid_account_payload_preserves_all_account_state(self):
+        """Invalid Stage A account data changes no DB, Sheets, holdings JSON, or GCS bundle."""
+        from src.api.kiwoom_api import KiwoomAPIClient
+        from src.engine.portfolio_manager import PortfolioManager
+
+        client = KiwoomAPIClient(
+            app_key="TEST_APP_KEY",
+            app_secret="TEST_APP_SECRET",
+            account_no="12345678-01",
+            use_mock=False,
+        )
+        client.access_token = "TEST_ACCESS_TOKEN"
+        manager = PortfolioManager(
+            self.db,
+            client,
+            holdings_backup_path=str(self.holdings_path),
+        )
+        manager.add_holding("005930", "삼성전자", 10, 70000.0)
+
+        before_positions = [
+            dict(row) for row in self.db.execute_query(
+                "SELECT * FROM portfolio_positions ORDER BY stock_code"
+            )
+        ]
+        before_stock_info = [
+            dict(row) for row in self.db.execute_query(
+                "SELECT * FROM stock_info ORDER BY stock_code"
+            )
+        ]
+        holdings_before = self.holdings_path.read_bytes()
+        invalid_positions = [{
+            "stock_code": "000490",
+            "stock_name": "대동",
+            "quantity": 0,
+            "avg_buy_price": 8000.0,
+            "current_price": 8050,
+        }]
+
+        runner = CloudRunner(
+            report_mode="INTRADAY",
+            bucket_name="test-bucket",
+            storage_client=self.mock_client,
+            state_dir=self.state_dir,
+            asof_dt=datetime(2026, 9, 3, 9, 35, 0),
+            report_session="0935",
+        )
+        briefing_builder = MagicMock()
+        with patch.object(client, "get_account_positions", return_value=invalid_positions):
+            with patch("src.engine.portfolio_reconciler.PortfolioReconciler") as reconciler_cls:
+                with patch.object(
+                    runner.state_adapter,
+                    "create_and_upload_bundle",
+                    wraps=runner.state_adapter.create_and_upload_bundle,
+                ) as bundle_upload:
+                    with self.assertRaisesRegex(ValueError, "INVALID_LIVE_ACCOUNT_POSITIONS"):
+                        runner.run_decoupled_briefing_pipeline(
+                            db=self.db,
+                            current_generation=None,
+                            account_sync_fn=lambda _db: manager.sync_portfolio_from_kiwoom(),
+                            market_collect_fn=lambda: {},
+                            market_validate_fn=lambda _snapshot: None,
+                            briefing_build_fn=briefing_builder,
+                            current_manifest=None,
+                            require_avg_buy_price=True,
+                        )
+
+        self.assertEqual(
+            [dict(row) for row in self.db.execute_query(
+                "SELECT * FROM portfolio_positions ORDER BY stock_code"
+            )],
+            before_positions,
+        )
+        self.assertEqual(
+            [dict(row) for row in self.db.execute_query(
+                "SELECT * FROM stock_info ORDER BY stock_code"
+            )],
+            before_stock_info,
+        )
+        self.assertEqual(self.holdings_path.read_bytes(), holdings_before)
+        reconciler_cls.assert_not_called()
+        briefing_builder.assert_not_called()
+        bundle_upload.assert_not_called()
+
+        bucket = self.mock_client.bucket("test-bucket")
+        self.assertNotIn("stockbot-state/current.json", bucket.blobs)
+        self.assertFalse(any("/bundles/" in name for name in bucket.blobs))
+        diagnostic_name = f"stockbot-state/stage_status/{runner.run_id}.json"
+        self.assertIn(diagnostic_name, bucket.blobs)
+        self.assertTrue(bucket.blob(diagnostic_name).exists())
+
     def test_18c_market_briefing_profile_routes_to_stage_abc_and_never_v4(self):
         """The production profile sends both scheduled report modes through Stage A/B/C only."""
         cases = (
