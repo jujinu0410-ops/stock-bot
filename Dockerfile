@@ -30,7 +30,7 @@ FROM base AS test
 ENV STOCKBOT_TEST_MODE=1 \
     STOCKBOT_CLOUD_MODE=1
 
-# Node is required by the archived E45 cross-language regression only.
+# Node is required by Apps Script cross-language regression tests, including M30 dispatch policy.
 # Keep Node and test dependencies out of the runtime image.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends nodejs \
