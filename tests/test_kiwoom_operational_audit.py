@@ -102,6 +102,40 @@ class TestKiwoomOperationalAudit(unittest.TestCase):
             self.assertIn("000490", codes)
             self.assertEqual(mock_post.call_count, 2)
 
+    def test_raw_account_rows_reject_invalid_values_before_deduplication(self):
+        """Malformed source rows and duplicate codes fail before any portfolio sync."""
+        self.client.RETRY_DELAYS = [0]
+        valid = {
+            "stk_cd": "A000490",
+            "stk_nm": "대동",
+            "rmnd_qty": "100",
+            "pur_pric": "8000",
+            "cur_prc": "8050",
+            "pred_close_pric": "8000",
+            "pur_amt": "800000",
+            "prft_rt": "0.6",
+        }
+        cases = [
+            ("zero_quantity", [{**valid, "rmnd_qty": "0"}]),
+            ("negative_quantity", [{**valid, "rmnd_qty": "-100"}]),
+            ("fractional_quantity", [{**valid, "rmnd_qty": "10.5"}]),
+            ("invalid_average_price", [{**valid, "pur_pric": "NaN"}]),
+            ("invalid_stock_code", [{**valid, "stk_cd": "BAD"}]),
+            ("invalid_current_price", [{**valid, "cur_prc": "broken"}]),
+            ("duplicate_stock_code", [valid.copy(), valid.copy()]),
+        ]
+
+        with patch("src.api.kiwoom_api._wait_for_kiwoom_account_tr"):
+            for case_name, rows in cases:
+                with self.subTest(case=case_name):
+                    response = MagicMock()
+                    response.status_code = 200
+                    response.json.return_value = {"acnt_evlt_remn_indv_tot": rows}
+                    response.headers = {"cont-yn": "N", "next-key": ""}
+                    with patch("requests.post", return_value=response):
+                        with self.assertRaisesRegex(RuntimeError, "INVALID_LIVE_ACCOUNT_POSITIONS"):
+                            self.client.get_account_positions()
+
     def test_02_second_page_failure_preserves_db_and_no_mail(self):
         """2. 두 번째 페이지 실패 -> 기존 DB 보존 및 메일 미발송 검증"""
         # 기존 DB에 기존 3개 종목 저장
