@@ -134,6 +134,9 @@ class TestCloudRunPhase1(unittest.TestCase):
 
     def setUp(self):
         self._orig_env = os.environ.copy()
+        os.environ["STOCKBOT_TEST_MODE"] = "1"
+        os.environ["STOCKBOT_ALLOW_LEGACY_V4_TESTS"] = "1"
+        os.environ.pop("STOCKBOT_REPORT_PROFILE", None)
         self.test_dir = Path(tempfile.mkdtemp(prefix="stockbot_cloud_test_"))
         self.state_dir = self.test_dir / "state"
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -387,7 +390,7 @@ class TestCloudRunPhase1(unittest.TestCase):
         fake_payload = self._sample_report_payload()
         fake_payload["notifier"].send_email.return_value = False
 
-        with patch.dict(os.environ, {"STOCKBOT_TEST_MODE": "0"}):
+        with patch.dict(os.environ, {"STOCKBOT_TEST_MODE": "0", "STOCKBOT_ALLOW_LEGACY_V4_TESTS": "1"}):
             with patch("main.run_post_market_analysis", return_value=(fake_held, [], fake_payload)):
                 with self.assertRaises(RuntimeError):
                     runner.run()
@@ -428,6 +431,72 @@ class TestCloudRunPhase1(unittest.TestCase):
                 runner.run()
 
         self.assertEqual(ptr_blob.generation, initial_gen)
+
+    def test_18b_missing_market_briefing_profile_fails_closed_even_in_test_mode(self):
+        """Production routing never reaches V4 when the briefing profile is absent."""
+        for mode in ("INTRADAY", "POSTMARKET"):
+            for test_mode in ("0", "1"):
+                with self.subTest(mode=mode, test_mode=test_mode):
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "STOCKBOT_REPORT_PROFILE": "",
+                            "STOCKBOT_TEST_MODE": test_mode,
+                            "STOCKBOT_ALLOW_LEGACY_V4_TESTS": "0",
+                        },
+                        clear=False,
+                    ):
+                        runner = CloudRunner(
+                            report_mode=mode,
+                            bucket_name="test-bucket",
+                            storage_client=self.mock_client,
+                            state_dir=self.state_dir,
+                        )
+                        with patch.object(self.db, "is_dispatch_already_sent", return_value=False):
+                            with patch.object(runner, "_run_market_briefing_decoupled") as mock_briefing:
+                                with patch("main.run_post_market_analysis") as mock_v4:
+                                    with self.assertRaisesRegex(RuntimeError, "MARKET_BRIEFING_PROFILE_REQUIRED"):
+                                        runner._run_fresh({}, None, self.db)
+                                    mock_briefing.assert_not_called()
+                                    mock_v4.assert_not_called()
+
+    def test_18c_market_briefing_profile_routes_to_stage_abc_and_never_v4(self):
+        """The production profile sends both scheduled report modes through Stage A/B/C only."""
+        cases = (
+            ("INTRADAY", "0935", datetime(2026, 9, 3, 9, 35, 0)),
+            ("POSTMARKET", "1550", datetime(2026, 9, 3, 15, 50, 0)),
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING",
+                "STOCKBOT_TEST_MODE": "0",
+                "STOCKBOT_ALLOW_LEGACY_V4_TESTS": "0",
+            },
+            clear=False,
+        ):
+            for mode, session, asof in cases:
+                with self.subTest(mode=mode):
+                    runner = CloudRunner(
+                        report_mode=mode,
+                        bucket_name="test-bucket",
+                        storage_client=self.mock_client,
+                        state_dir=self.state_dir,
+                        asof_dt=asof,
+                        report_session=session,
+                    )
+                    expected = {"status": "SUCCESS", "run_id": runner.run_id}
+                    with patch.object(
+                        self.db, "is_dispatch_already_sent", return_value=False
+                    ):
+                        with patch.object(
+                            runner, "_run_market_briefing_decoupled", return_value=expected
+                        ) as mock_briefing:
+                            with patch("main.run_post_market_analysis") as mock_v4:
+                                result = runner._run_fresh({}, None, self.db)
+                    self.assertEqual(result, expected)
+                    mock_briefing.assert_called_once_with({}, None, self.db)
+                    mock_v4.assert_not_called()
 
     # =========================================================================
     # Group 3: Single-Shot Policy Shadow & 30m Authority (Tests 19-25)
@@ -647,6 +716,8 @@ class TestCloudRunPhase1StateMachine(unittest.TestCase):
     def setUp(self):
         self._orig_env = os.environ.copy()
         os.environ["STOCKBOT_TEST_MODE"] = "1"
+        os.environ["STOCKBOT_ALLOW_LEGACY_V4_TESTS"] = "1"
+        os.environ.pop("STOCKBOT_REPORT_PROFILE", None)
         self.test_dir = Path(tempfile.mkdtemp(prefix="stockbot_sm_test_"))
         self.state_dir = self.test_dir / "state"
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -747,7 +818,7 @@ class TestCloudRunPhase1StateMachine(unittest.TestCase):
         payload = self._fresh_report_payload(notifier)
 
         with patch("main.run_post_market_analysis", return_value=(fake_held, [], payload)):
-            with patch.dict(os.environ, {"STOCKBOT_TEST_MODE": "0"}):
+            with patch.dict(os.environ, {"STOCKBOT_TEST_MODE": "0", "STOCKBOT_ALLOW_LEGACY_V4_TESTS": "1"}):
                 with self.assertRaises(RuntimeError):
                     runner.run()
 

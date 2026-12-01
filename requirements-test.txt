@@ -1,0 +1,2 @@
+# Test-only dependencies. Runtime image intentionally does not install these.
+Flask>=3.1,<4.0

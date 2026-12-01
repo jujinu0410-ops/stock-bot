@@ -1,0 +1,384 @@
+# StockBot MARKET_BRIEFING Runner image build.
+#
+# Separate from cloudbuild.yaml. This pipeline builds and tests the test target,
+# runs the isolated full regression suite, builds and smoke-tests the runtime image,
+# then pushes only the final SHA-tagged runtime image after all steps succeed.
+#
+# It does NOT execute CloudRunner, access a live account, send Gmail, or change
+# Cloud Run Jobs, Scheduler, Secret Manager, Apps Script, Gmail, or Sheets.
+#
+# REQUIRED LOCAL PRE-FLIGHT (PowerShell, from repository root):
+#   if ((git branch --show-current) -ne "fix/market-briefing-fail-closed-20261201") { throw "Wrong branch" }
+#   if (git status --porcelain) { throw "Working tree must be clean" }
+#   $sha = (git rev-parse HEAD).Trim()
+#   if ($sha -notmatch '^[0-9a-f]{40}$') { throw "Invalid HEAD SHA" }
+#   gcloud builds submit --project stock-monitoring-prod --region asia-northeast3 --config cloudbuild.runner.yaml --substitutions="_GIT_SHA=$sha" .
+#
+# Cloud Build validates the supplied SHA format and writes it into the OCI revision
+# label. The caller must ensure the uploaded source directory is the clean checkout
+# at that exact HEAD. A local source archive does not independently prove Git ancestry.
+#
+# Artifact Registry repository-wide immutable tags are a required precondition.
+# This file checks that setting but never changes repository settings.
+
+serviceAccount: 'projects/stock-monitoring-prod/serviceAccounts/market-briefing-runner-build@stock-monitoring-prod.iam.gserviceaccount.com'
+
+steps:
+  # 1. Fail closed on wrong project, invalid SHA, or mutable Artifact Registry tags.
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: 'preflight-project-sha-and-immutable-tags'
+    entrypoint: 'sh'
+    args:
+      - '-ceu'
+      - |
+        test "$PROJECT_ID" = "stock-monitoring-prod" || {
+          echo "[FAIL] Unexpected Cloud Build project."
+          exit 1
+        }
+
+        echo '${_GIT_SHA}' | grep -Eq '^[0-9a-f]{40}$' || {
+          echo "[FAIL] _GIT_SHA must be a full 40-character lowercase commit SHA."
+          exit 1
+        }
+
+        gcloud artifacts repositories describe market-briefing-runner-images \
+          --project="$PROJECT_ID" \
+          --location=asia-northeast3 \
+          --format='value(dockerConfig.immutableTags)' > /tmp/stockbot-immutable-tags
+        grep -E '^(True|true)$' /tmp/stockbot-immutable-tags >/dev/null || {
+          echo "[FAIL] Artifact Registry market-briefing-runner-images must have immutable tags enabled."
+          echo "[INFO] This build does not change repository settings."
+          exit 1
+        }
+
+        echo "[OK] Project, SHA format, and immutable-tag policy verified."
+
+  # 2. Build the test target locally. It is not listed under images: and is never pushed.
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-runner-test-image'
+    args:
+      - 'build'
+      - '--target'
+      - 'test'
+      - '-t'
+      - 'stockbot-runner-test:${_GIT_SHA}'
+      - '.'
+
+  # 3. Verify Stage A/B/C wiring, KIS-free runtime sources, CLI sessions, and the
+  #    legacy M30 wrapper. This does not invoke CloudRunner or any live service.
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'test-image-entrypoint-smoke'
+    args:
+      - 'run'
+      - '--rm'
+      - '--env'
+      - 'STOCKBOT_TEST_MODE=1'
+      - '--env'
+      - 'STOCKBOT_CLOUD_MODE=1'
+      - '--env'
+      - 'STOCKBOT_STATE_DIR=/tmp/stockbot'
+      - '--env'
+      - 'STOCKBOT_REPORT_PROFILE=MARKET_BRIEFING'
+      - '--env'
+      - 'TZ=Asia/Seoul'
+      - '--entrypoint'
+      - 'python'
+      - 'stockbot-runner-test:${_GIT_SHA}'
+      - '-c'
+      - |
+        import os
+        import pathlib
+        import re
+        import subprocess
+        import sys
+
+        from unittest.mock import MagicMock
+
+        from cloud_runner import CloudRunner, build_parser
+
+        node_version = subprocess.check_output(["node", "--version"], text=True).strip()
+        assert node_version.startswith("v"), node_version
+
+        def assert_no_kis_runtime_refs():
+            roots = [
+                pathlib.Path("/app/main.py"),
+                pathlib.Path("/app/cloud_runner.py"),
+                pathlib.Path("/app/m30_job_entry.py"),
+            ]
+            for root in (pathlib.Path("/app/src"), pathlib.Path("/app/services")):
+                roots.extend(root.rglob("*.py"))
+            hits = []
+            for source in roots:
+                if source.is_file() and re.search(
+                    r"\bKIS\b|KIS_[A-Z0-9_]+",
+                    source.read_text(encoding="utf-8", errors="replace"),
+                    re.IGNORECASE,
+                ):
+                    hits.append(str(source.relative_to("/app")))
+            assert not hits, f"Unexpected KIS references in runtime code: {hits}"
+
+        assert_no_kis_runtime_refs()
+
+        for method in (
+            "run_decoupled_briefing_pipeline",
+            "_run_market_briefing_decoupled",
+            "_write_stage_status",
+        ):
+            assert callable(getattr(CloudRunner, method, None)), f"Missing Runner method: {method}"
+
+        # Test-mode alone must not unlock the legacy V4 intraday/postmarket path.
+        saved_env = os.environ.copy()
+        try:
+            os.environ["STOCKBOT_TEST_MODE"] = "1"
+            os.environ.pop("STOCKBOT_REPORT_PROFILE", None)
+            os.environ.pop("STOCKBOT_ALLOW_LEGACY_V4_TESTS", None)
+            for mode in ("INTRADAY", "POSTMARKET"):
+                probe_runner = CloudRunner.__new__(CloudRunner)
+                probe_runner.report_mode = mode
+                probe_runner.force = False
+                probe_runner.dispatch_id = "RUNNER_PREFLIGHT"
+                probe_runner.state_dir = pathlib.Path("/tmp/stockbot")
+                probe_db = MagicMock()
+                probe_db.is_dispatch_already_sent.return_value = False
+                try:
+                    probe_runner._run_fresh({}, None, probe_db)
+                except RuntimeError as exc:
+                    assert "MARKET_BRIEFING_PROFILE_REQUIRED" in str(exc), str(exc)
+                else:
+                    raise AssertionError(f"{mode} fell through to legacy V4 without MARKET_BRIEFING")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+        actions = {action.dest: action for action in build_parser()._actions}
+        assert set(actions["mode"].choices) >= {"INTRADAY", "POSTMARKET"}
+        assert set(actions["session"].choices) >= {"0935", "1335", "1550"}
+
+        env = os.environ.copy()
+        wrapper_probe = (
+            "import os,pathlib; "
+            "assert os.getenv('STOCKBOT_TIMEFRAME_CONTRACT') == 'KRX_M30_V1'; "
+            "assert os.getenv('STOCKBOT_BAR_INTERVAL_MINUTES') == '30'; "
+            "assert pathlib.Path.cwd().resolve() == pathlib.Path('/app').resolve(); "
+            "print('M30_WRAPPER_OK')"
+        )
+        probe = subprocess.run(
+            [sys.executable, "m30_job_entry.py", "-c", wrapper_probe],
+            cwd="/app",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert probe.returncode == 0, probe.stdout + probe.stderr
+        assert "M30_WRAPPER_OK" in probe.stdout
+
+        help_result = subprocess.run(
+            [sys.executable, "m30_job_entry.py", "cloud_runner.py", "--help"],
+            cwd="/app",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert help_result.returncode == 0, help_result.stdout + help_result.stderr
+        assert "--mode" in help_result.stdout and "--session" in help_result.stdout
+
+        print("[OK] KIS-free runtime source, Stage A/B/C, CLI sessions, and M30 wrapper verified.")
+
+  # 4. Run the repository's isolated full Python regression suite.
+  #    The wrapper sets KIWOOM_USE_MOCK=True only inside its test subprocess.
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'run-isolated-full-regression'
+    args:
+      - 'run'
+      - '--rm'
+      - '--env'
+      - 'STOCKBOT_TEST_MODE=1'
+      - '--env'
+      - 'STOCKBOT_CLOUD_MODE=1'
+      - '--env'
+      - 'STOCKBOT_STATE_DIR=/tmp/stockbot'
+      - '--env'
+      - 'TZ=Asia/Seoul'
+      - '--entrypoint'
+      - 'python'
+      - 'stockbot-runner-test:${_GIT_SHA}'
+      - 'scripts/run_tests_isolated.py'
+
+  # 5. Build the lean runtime image only after smoke and full regression pass.
+  #    Test-only Node/Flask dependencies stay in the test stage; OCI labels are applied here.
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-runner-runtime-image'
+    args:
+      - 'build'
+      - '--target'
+      - 'runtime'
+      - '--label'
+      - 'org.opencontainers.image.source=https://github.com/jujinu0410-ops/stock-bot'
+      - '--label'
+      - 'org.opencontainers.image.revision=${_GIT_SHA}'
+      - '-t'
+      - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}'
+      - '.'
+
+  # 6. Verify OCI metadata before the image is pushed.
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'verify-runtime-image-metadata'
+    entrypoint: 'sh'
+    args:
+      - '-ceu'
+      - |
+        docker image inspect --format='{{ index .Config.Labels "org.opencontainers.image.revision" }}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-revision
+        grep -Fx '${_GIT_SHA}' /tmp/stockbot-image-revision >/dev/null
+
+        docker image inspect --format='{{json .Config.Entrypoint}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-entrypoint
+        grep -Fx '["python","cloud_runner.py"]' /tmp/stockbot-image-entrypoint >/dev/null
+
+        docker image inspect --format='{{.Config.WorkingDir}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-workingdir
+        grep -Fx '/app' /tmp/stockbot-image-workingdir >/dev/null
+
+        docker image inspect --format='{{.Config.User}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-user
+        grep -Fx 'stockbot' /tmp/stockbot-image-user >/dev/null
+
+        echo "[OK] OCI revision, entrypoint, working directory, and runtime user verified."
+
+  # 7. Smoke-test the actual runtime filesystem and legacy Job command without
+  #    executing CloudRunner. Cloud Run Job command and Scheduler overrides stay unchanged.
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'verify-runtime-image-and-m30-wrapper'
+    args:
+      - 'run'
+      - '--rm'
+      - '--env'
+      - 'STOCKBOT_TEST_MODE=1'
+      - '--env'
+      - 'STOCKBOT_CLOUD_MODE=1'
+      - '--env'
+      - 'STOCKBOT_STATE_DIR=/tmp/stockbot'
+      - '--env'
+      - 'STOCKBOT_REPORT_PROFILE=MARKET_BRIEFING'
+      - '--env'
+      - 'TZ=Asia/Seoul'
+      - '--entrypoint'
+      - 'python'
+      - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}'
+      - '-c'
+      - |
+        import os
+        import pathlib
+        import re
+        import shutil
+        import subprocess
+        import sys
+        from unittest.mock import MagicMock
+
+        from cloud_runner import CloudRunner, build_parser
+
+        assert os.getenv("STOCKBOT_ALLOW_LEGACY_V4_TESTS") is None, "Test-only V4 opt-in must not be baked into runtime"
+        assert shutil.which("node") is None, "Node.js must remain test-stage-only"
+
+        app = pathlib.Path("/app").resolve()
+        m30 = pathlib.Path("/app/m30")
+        assert m30.is_symlink(), "/app/m30 must be a symlink"
+        assert m30.resolve() == app, "/app/m30 must resolve to /app"
+        assert pathlib.Path("/app/cloud_runner.py").is_file()
+        assert pathlib.Path("/app/m30_job_entry.py").is_file()
+
+        roots = [
+            pathlib.Path("/app/main.py"),
+            pathlib.Path("/app/cloud_runner.py"),
+            pathlib.Path("/app/m30_job_entry.py"),
+        ]
+        for root in (pathlib.Path("/app/src"), pathlib.Path("/app/services")):
+            roots.extend(root.rglob("*.py"))
+        kis_hits = [
+            str(source.relative_to("/app"))
+            for source in roots
+            if source.is_file() and re.search(
+                r"\bKIS\b|KIS_[A-Z0-9_]+",
+                source.read_text(encoding="utf-8", errors="replace"),
+                re.IGNORECASE,
+            )
+        ]
+        assert not kis_hits, f"Unexpected KIS references in runtime code: {kis_hits}"
+
+        for method in (
+            "run_decoupled_briefing_pipeline",
+            "_run_market_briefing_decoupled",
+            "_write_stage_status",
+        ):
+            assert callable(getattr(CloudRunner, method, None)), f"Missing Runner method: {method}"
+
+        # Test-mode alone must not unlock the legacy V4 intraday/postmarket path.
+        saved_env = os.environ.copy()
+        try:
+            os.environ["STOCKBOT_TEST_MODE"] = "1"
+            os.environ.pop("STOCKBOT_REPORT_PROFILE", None)
+            os.environ.pop("STOCKBOT_ALLOW_LEGACY_V4_TESTS", None)
+            for mode in ("INTRADAY", "POSTMARKET"):
+                probe_runner = CloudRunner.__new__(CloudRunner)
+                probe_runner.report_mode = mode
+                probe_runner.force = False
+                probe_runner.dispatch_id = "RUNNER_PREFLIGHT"
+                probe_runner.state_dir = pathlib.Path("/tmp/stockbot")
+                probe_db = MagicMock()
+                probe_db.is_dispatch_already_sent.return_value = False
+                try:
+                    probe_runner._run_fresh({}, None, probe_db)
+                except RuntimeError as exc:
+                    assert "MARKET_BRIEFING_PROFILE_REQUIRED" in str(exc), str(exc)
+                else:
+                    raise AssertionError(f"{mode} fell through to legacy V4 without MARKET_BRIEFING")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
+
+        actions = {action.dest: action for action in build_parser()._actions}
+        assert set(actions["mode"].choices) >= {"INTRADAY", "POSTMARKET"}
+        assert set(actions["session"].choices) >= {"0935", "1335", "1550"}
+
+        env = os.environ.copy()
+        wrapper_probe = (
+            "import os,pathlib; "
+            "assert os.getenv('STOCKBOT_TIMEFRAME_CONTRACT') == 'KRX_M30_V1'; "
+            "assert os.getenv('STOCKBOT_BAR_INTERVAL_MINUTES') == '30'; "
+            "assert pathlib.Path.cwd().resolve() == pathlib.Path('/app').resolve(); "
+            "print('M30_RUNTIME_WRAPPER_OK')"
+        )
+        probe = subprocess.run(
+            [sys.executable, "/app/m30_job_entry.py", "-c", wrapper_probe],
+            cwd="/app",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert probe.returncode == 0, probe.stdout + probe.stderr
+        assert "M30_RUNTIME_WRAPPER_OK" in probe.stdout
+
+        help_result = subprocess.run(
+            [sys.executable, "/app/m30_job_entry.py", "cloud_runner.py", "--help"],
+            cwd="/app",
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert help_result.returncode == 0, help_result.stdout + help_result.stderr
+        assert "--mode" in help_result.stdout and "--session" in help_result.stdout
+
+        print("[OK] Runtime layout, KIS-free source, Stage A/B/C, CLI sessions, and M30 wrapper verified.")
+
+# Cloud Build pushes this one image only after all seven steps succeed.
+# No :latest tag is created or pushed.
+images:
+  - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}'
+
+substitutions:
+  _GIT_SHA: 'REPLACE_WITH_FULL_40_CHARACTER_COMMIT_SHA'
+
+timeout: '7200s'
+
+options:
+  logging: CLOUD_LOGGING_ONLY
