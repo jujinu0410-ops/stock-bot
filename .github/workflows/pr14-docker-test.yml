@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - fix/pr14-predeploy-hardening-20261202
+      - fix/kiwoom-closing-sentinel-888888-20261202
 
 permissions:
   contents: read
@@ -29,10 +30,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF_NAME" = "fix/pr14-predeploy-hardening-20261202"
+          case "$GITHUB_REF_NAME" in
+            fix/pr14-predeploy-hardening-20261202|fix/kiwoom-closing-sentinel-888888-20261202) ;;
+            *) echo "[FAIL] Unexpected branch: $GITHUB_REF_NAME"; exit 1 ;;
+          esac
           actual_sha="$(git rev-parse HEAD)"
           test "$actual_sha" = "$GITHUB_SHA"
-          echo "Verified source commit: $actual_sha"
+          echo "Verified source commit: $actual_sha on $GITHUB_REF_NAME"
 
       - name: Build Docker test target only
         shell: bash
