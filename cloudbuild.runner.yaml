@@ -7,16 +7,20 @@
 # It does NOT execute CloudRunner, access a live account, send Gmail, or change
 # Cloud Run Jobs, Scheduler, Secret Manager, Apps Script, Gmail, or Sheets.
 #
-# REQUIRED LOCAL PRE-FLIGHT (PowerShell, from repository root):
-#   if ((git branch --show-current) -ne "fix/pr14-predeploy-hardening-20261202") { throw "Wrong branch" }
+# REQUIRED SOURCE: a GitHub-connected Cloud Build trigger bound to jujinu0410-ops/stock-bot.
+# Manual "gcloud builds submit" source uploads are intentionally rejected because
+# they cannot independently prove that the uploaded source matches a claimed commit.
+# Cloud Build's trigger-provided COMMIT_SHA, REPO_NAME, and TRIGGER_NAME are checked
+# before any image build. Configure the trigger for the intended protected branch.
+#
+# Local operator preflight (PowerShell, from repository root):
 #   if (git status --porcelain) { throw "Working tree must be clean" }
 #   $sha = (git rev-parse HEAD).Trim()
 #   if ($sha -notmatch '^[0-9a-f]{40}$') { throw "Invalid HEAD SHA" }
-#   gcloud builds submit --project stock-monitoring-prod --region asia-northeast3 --config cloudbuild.runner.yaml --substitutions="_GIT_SHA=$sha" .
+#   Write-Host "Expected trigger source commit: $sha"
 #
-# Cloud Build validates the supplied SHA format and writes it into the OCI revision
-# label. The caller must ensure the uploaded source directory is the clean checkout
-# at that exact HEAD. A local source archive does not independently prove Git ancestry.
+# Artifact Registry repository-wide immutable tags are a required precondition.
+# This file checks that setting but never changes repository settings.
 #
 # Artifact Registry repository-wide immutable tags are a required precondition.
 # This file checks that setting but never changes repository settings.
@@ -28,6 +32,10 @@ steps:
   - name: 'gcr.io/cloud-builders/gcloud'
     id: 'preflight-project-sha-and-immutable-tags'
     entrypoint: 'sh'
+    env:
+      - 'SOURCE_COMMIT_SHA=$COMMIT_SHA'
+      - 'SOURCE_REPO_NAME=$REPO_NAME'
+      - 'SOURCE_TRIGGER_NAME=$TRIGGER_NAME'
     args:
       - '-ceu'
       - |
@@ -36,8 +44,16 @@ steps:
           exit 1
         }
 
-        echo '${_GIT_SHA}' | grep -Eq '^[0-9a-f]{40}$' || {
-          echo "[FAIL] _GIT_SHA must be a full 40-character lowercase commit SHA."
+        test -n "$SOURCE_TRIGGER_NAME" || {
+          echo "[FAIL] A GitHub-connected Cloud Build trigger is required."
+          exit 1
+        }
+        test "$SOURCE_REPO_NAME" = "stock-bot" || {
+          echo "[FAIL] Unexpected source repository."
+          exit 1
+        }
+        printf '%s\\n' "$SOURCE_COMMIT_SHA" | grep -Eq '^[0-9a-f]{40}$' || {
+          echo "[FAIL] Trigger-provided COMMIT_SHA must be a full 40-character lowercase commit SHA."
           exit 1
         }
 
@@ -61,7 +77,7 @@ steps:
       - '--target'
       - 'test'
       - '-t'
-      - 'stockbot-runner-test:${_GIT_SHA}'
+      - 'stockbot-runner-test:$COMMIT_SHA'
       - '.'
 
   # 3. Verify Stage A/B/C wiring, KIS-free runtime sources, CLI sessions, and the
@@ -71,6 +87,8 @@ steps:
     args:
       - 'run'
       - '--rm'
+      - '--network'
+      - 'none'
       - '--env'
       - 'STOCKBOT_TEST_MODE=1'
       - '--env'
@@ -83,7 +101,7 @@ steps:
       - 'TZ=Asia/Seoul'
       - '--entrypoint'
       - 'python'
-      - 'stockbot-runner-test:${_GIT_SHA}'
+      - 'stockbot-runner-test:$COMMIT_SHA'
       - '-c'
       - |
         import os
@@ -192,6 +210,8 @@ steps:
     args:
       - 'run'
       - '--rm'
+      - '--network'
+      - 'none'
       - '--env'
       - 'STOCKBOT_TEST_MODE=1'
       - '--env'
@@ -202,7 +222,7 @@ steps:
       - 'TZ=Asia/Seoul'
       - '--entrypoint'
       - 'python'
-      - 'stockbot-runner-test:${_GIT_SHA}'
+      - 'stockbot-runner-test:$COMMIT_SHA'
       - 'scripts/run_tests_isolated.py'
 
   # 5. Build the lean runtime image only after smoke and full regression pass.
@@ -216,9 +236,9 @@ steps:
       - '--label'
       - 'org.opencontainers.image.source=https://github.com/jujinu0410-ops/stock-bot'
       - '--label'
-      - 'org.opencontainers.image.revision=${_GIT_SHA}'
+      - 'org.opencontainers.image.revision=$COMMIT_SHA'
       - '-t'
-      - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}'
+      - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:$COMMIT_SHA'
       - '.'
 
   # 6. Verify OCI metadata before the image is pushed.
@@ -228,16 +248,16 @@ steps:
     args:
       - '-ceu'
       - |
-        docker image inspect --format='{{ index .Config.Labels "org.opencontainers.image.revision" }}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-revision
-        grep -Fx '${_GIT_SHA}' /tmp/stockbot-image-revision >/dev/null
+        docker image inspect --format='{{ index .Config.Labels "org.opencontainers.image.revision" }}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:$COMMIT_SHA' > /tmp/stockbot-image-revision
+        grep -Fx '$COMMIT_SHA' /tmp/stockbot-image-revision >/dev/null
 
-        docker image inspect --format='{{json .Config.Entrypoint}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-entrypoint
+        docker image inspect --format='{{json .Config.Entrypoint}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:$COMMIT_SHA' > /tmp/stockbot-image-entrypoint
         grep -Fx '["python","cloud_runner.py"]' /tmp/stockbot-image-entrypoint >/dev/null
 
-        docker image inspect --format='{{.Config.WorkingDir}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-workingdir
+        docker image inspect --format='{{.Config.WorkingDir}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:$COMMIT_SHA' > /tmp/stockbot-image-workingdir
         grep -Fx '/app' /tmp/stockbot-image-workingdir >/dev/null
 
-        docker image inspect --format='{{.Config.User}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}' > /tmp/stockbot-image-user
+        docker image inspect --format='{{.Config.User}}' 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:$COMMIT_SHA' > /tmp/stockbot-image-user
         grep -Fx 'stockbot' /tmp/stockbot-image-user >/dev/null
 
         echo "[OK] OCI revision, entrypoint, working directory, and runtime user verified."
@@ -249,6 +269,8 @@ steps:
     args:
       - 'run'
       - '--rm'
+      - '--network'
+      - 'none'
       - '--env'
       - 'STOCKBOT_TEST_MODE=1'
       - '--env'
@@ -261,7 +283,7 @@ steps:
       - 'TZ=Asia/Seoul'
       - '--entrypoint'
       - 'python'
-      - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}'
+      - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:$COMMIT_SHA'
       - '-c'
       - |
         import os
@@ -375,10 +397,8 @@ steps:
 # Cloud Build pushes this one image only after all seven steps succeed.
 # No :latest tag is created or pushed.
 images:
-  - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}'
+  - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:$COMMIT_SHA'
 
-substitutions:
-  _GIT_SHA: 'REPLACE_WITH_FULL_40_CHARACTER_COMMIT_SHA'
 
 timeout: '7200s'
 
