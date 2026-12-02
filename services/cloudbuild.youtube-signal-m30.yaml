@@ -28,14 +28,14 @@ steps:
           echo "[FAIL] Unexpected source repository."
           exit 1
         }
-        printf '%s\\n' "$SOURCE_COMMIT_SHA" | grep -Eq '^[0-9a-f]{40}$' || {
+        printf '%s\n' "$SOURCE_COMMIT_SHA" | grep -Eq '^[0-9a-f]{40}$' || {
           echo "[FAIL] Trigger-provided COMMIT_SHA must be a full 40-character lowercase commit SHA."
           exit 1
         }
 
-        gcloud artifacts repositories describe "$TARGET_REPOSITORY" \\
-          --project="$PROJECT_ID" \\
-          --location="$TARGET_REGION" \\
+        gcloud artifacts repositories describe "$TARGET_REPOSITORY" \
+          --project="$PROJECT_ID" \
+          --location="$TARGET_REGION" \
           --format='value(dockerConfig.immutableTags)' > /tmp/m30-immutable-tags
         grep -E '^(True|true)$' /tmp/m30-immutable-tags >/dev/null || {
           echo "[FAIL] M30 Artifact Registry repository must exist with immutable tags enabled."
