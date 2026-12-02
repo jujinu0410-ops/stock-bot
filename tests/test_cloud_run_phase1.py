@@ -134,6 +134,9 @@ class TestCloudRunPhase1(unittest.TestCase):
 
     def setUp(self):
         self._orig_env = os.environ.copy()
+        os.environ["STOCKBOT_TEST_MODE"] = "1"
+        os.environ["STOCKBOT_ALLOW_LEGACY_V4_TESTS"] = "1"
+        os.environ.pop("STOCKBOT_REPORT_PROFILE", None)
         self.test_dir = Path(tempfile.mkdtemp(prefix="stockbot_cloud_test_"))
         self.state_dir = self.test_dir / "state"
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -387,7 +390,7 @@ class TestCloudRunPhase1(unittest.TestCase):
         fake_payload = self._sample_report_payload()
         fake_payload["notifier"].send_email.return_value = False
 
-        with patch.dict(os.environ, {"STOCKBOT_TEST_MODE": "0"}):
+        with patch.dict(os.environ, {"STOCKBOT_TEST_MODE": "1", "STOCKBOT_ALLOW_LEGACY_V4_TESTS": "1"}):
             with patch("main.run_post_market_analysis", return_value=(fake_held, [], fake_payload)):
                 with self.assertRaises(RuntimeError):
                     runner.run()
@@ -428,6 +431,172 @@ class TestCloudRunPhase1(unittest.TestCase):
                 runner.run()
 
         self.assertEqual(ptr_blob.generation, initial_gen)
+
+    def test_18b_missing_market_briefing_profile_fails_closed_even_in_test_mode(self):
+        """Production routing never reaches V4 when the briefing profile is absent."""
+        for mode in ("INTRADAY", "POSTMARKET"):
+            for test_mode, legacy_flag in (("0", "0"), ("0", "1"), ("1", "0")):
+                with self.subTest(mode=mode, test_mode=test_mode):
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "STOCKBOT_REPORT_PROFILE": "",
+                            "STOCKBOT_TEST_MODE": test_mode,
+                            "STOCKBOT_ALLOW_LEGACY_V4_TESTS": legacy_flag,
+                        },
+                        clear=False,
+                    ):
+                        runner = CloudRunner(
+                            report_mode=mode,
+                            bucket_name="test-bucket",
+                            storage_client=self.mock_client,
+                            state_dir=self.state_dir,
+                        )
+                        with patch.object(self.db, "is_dispatch_already_sent", return_value=False):
+                            with patch.object(runner, "_run_market_briefing_decoupled") as mock_briefing:
+                                with patch("main.run_post_market_analysis") as mock_v4:
+                                    with self.assertRaisesRegex(RuntimeError, "MARKET_BRIEFING_PROFILE_REQUIRED"):
+                                        runner._run_fresh({}, None, self.db)
+                                    mock_briefing.assert_not_called()
+                                    mock_v4.assert_not_called()
+
+    def test_stage_a_invalid_account_payload_preserves_all_account_state(self):
+        """Invalid Stage A account data changes no DB, Sheets, holdings JSON, or GCS bundle."""
+        from src.api.kiwoom_api import KiwoomAPIClient
+        from src.engine.portfolio_manager import PortfolioManager
+
+        client = KiwoomAPIClient(
+            app_key="TEST_APP_KEY",
+            app_secret="TEST_APP_SECRET",
+            account_no="12345678-01",
+            use_mock=False,
+        )
+        client.access_token = "TEST_ACCESS_TOKEN"
+        manager = PortfolioManager(
+            self.db,
+            client,
+            holdings_backup_path=str(self.holdings_path),
+        )
+        manager.add_holding("005930", "삼성전자", 10, 70000.0)
+
+        before_positions = [
+            dict(row) for row in self.db.execute_query(
+                "SELECT * FROM portfolio_positions ORDER BY stock_code"
+            )
+        ]
+        before_stock_info = [
+            dict(row) for row in self.db.execute_query(
+                "SELECT * FROM stock_info ORDER BY stock_code"
+            )
+        ]
+        holdings_before = self.holdings_path.read_bytes()
+        invalid_raw_response = MagicMock()
+        invalid_raw_response.status_code = 200
+        invalid_raw_response.json.return_value = {
+            "acnt_evlt_remn_indv_tot": [{
+                "stk_cd": "A000490",
+                "stk_nm": "대동",
+                "rmnd_qty": "0",
+                "pur_pric": "8000",
+                "cur_prc": "8050",
+                "pred_close_pric": "8000",
+            }]
+        }
+        invalid_raw_response.headers = {"cont-yn": "N", "next-key": ""}
+        client.RETRY_DELAYS = [0]
+
+        # This test pins a MARKET_BRIEFING session, so enable that profile explicitly.
+        os.environ["STOCKBOT_REPORT_PROFILE"] = "MARKET_BRIEFING"
+        runner = CloudRunner(
+            report_mode="INTRADAY",
+            bucket_name="test-bucket",
+            storage_client=self.mock_client,
+            state_dir=self.state_dir,
+            asof_dt=datetime(2026, 9, 3, 9, 35, 0),
+            report_session="0935",
+        )
+        briefing_builder = MagicMock()
+        with patch("src.api.kiwoom_api._wait_for_kiwoom_account_tr"):
+            with patch("src.api.kiwoom_api.requests.post", return_value=invalid_raw_response):
+                with patch("src.engine.portfolio_reconciler.PortfolioReconciler") as reconciler_cls:
+                    with patch.object(
+                        runner.state_adapter,
+                        "create_and_upload_bundle",
+                        wraps=runner.state_adapter.create_and_upload_bundle,
+                    ) as bundle_upload:
+                        with self.assertRaisesRegex(RuntimeError, "INVALID_LIVE_ACCOUNT_POSITIONS"):
+                            runner.run_decoupled_briefing_pipeline(
+                                db=self.db,
+                                current_generation=None,
+                                account_sync_fn=lambda _db: manager.sync_portfolio_from_kiwoom(),
+                                market_collect_fn=lambda: {},
+                                market_validate_fn=lambda _snapshot: None,
+                                briefing_build_fn=briefing_builder,
+                                current_manifest=None,
+                                require_avg_buy_price=True,
+                            )
+
+        self.assertEqual(
+            [dict(row) for row in self.db.execute_query(
+                "SELECT * FROM portfolio_positions ORDER BY stock_code"
+            )],
+            before_positions,
+        )
+        self.assertEqual(
+            [dict(row) for row in self.db.execute_query(
+                "SELECT * FROM stock_info ORDER BY stock_code"
+            )],
+            before_stock_info,
+        )
+        self.assertEqual(self.holdings_path.read_bytes(), holdings_before)
+        reconciler_cls.assert_not_called()
+        briefing_builder.assert_not_called()
+        bundle_upload.assert_not_called()
+
+        bucket = self.mock_client.bucket("test-bucket")
+        self.assertNotIn("stockbot-state/current.json", bucket.blobs)
+        self.assertFalse(any("/bundles/" in name for name in bucket.blobs))
+        diagnostic_name = f"stockbot-state/stage_status/{runner.run_id}.json"
+        self.assertIn(diagnostic_name, bucket.blobs)
+        self.assertTrue(bucket.blob(diagnostic_name).exists())
+
+    def test_18c_market_briefing_profile_routes_to_stage_abc_and_never_v4(self):
+        """The production profile sends both scheduled report modes through Stage A/B/C only."""
+        cases = (
+            ("INTRADAY", "0935", datetime(2026, 9, 3, 9, 35, 0)),
+            ("POSTMARKET", "1550", datetime(2026, 9, 3, 15, 50, 0)),
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING",
+                "STOCKBOT_TEST_MODE": "0",
+                "STOCKBOT_ALLOW_LEGACY_V4_TESTS": "0",
+            },
+            clear=False,
+        ):
+            for mode, session, asof in cases:
+                with self.subTest(mode=mode):
+                    runner = CloudRunner(
+                        report_mode=mode,
+                        bucket_name="test-bucket",
+                        storage_client=self.mock_client,
+                        state_dir=self.state_dir,
+                        asof_dt=asof,
+                        report_session=session,
+                    )
+                    expected = {"status": "SUCCESS", "run_id": runner.run_id}
+                    with patch.object(
+                        self.db, "is_dispatch_already_sent", return_value=False
+                    ):
+                        with patch.object(
+                            runner, "_run_market_briefing_decoupled", return_value=expected
+                        ) as mock_briefing:
+                            with patch("main.run_post_market_analysis") as mock_v4:
+                                result = runner._run_fresh({}, None, self.db)
+                    self.assertEqual(result, expected)
+                    mock_briefing.assert_called_once_with({}, None, self.db)
+                    mock_v4.assert_not_called()
 
     # =========================================================================
     # Group 3: Single-Shot Policy Shadow & 30m Authority (Tests 19-25)
@@ -647,6 +816,8 @@ class TestCloudRunPhase1StateMachine(unittest.TestCase):
     def setUp(self):
         self._orig_env = os.environ.copy()
         os.environ["STOCKBOT_TEST_MODE"] = "1"
+        os.environ["STOCKBOT_ALLOW_LEGACY_V4_TESTS"] = "1"
+        os.environ.pop("STOCKBOT_REPORT_PROFILE", None)
         self.test_dir = Path(tempfile.mkdtemp(prefix="stockbot_sm_test_"))
         self.state_dir = self.test_dir / "state"
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -747,7 +918,7 @@ class TestCloudRunPhase1StateMachine(unittest.TestCase):
         payload = self._fresh_report_payload(notifier)
 
         with patch("main.run_post_market_analysis", return_value=(fake_held, [], payload)):
-            with patch.dict(os.environ, {"STOCKBOT_TEST_MODE": "0"}):
+            with patch.dict(os.environ, {"STOCKBOT_TEST_MODE": "1", "STOCKBOT_ALLOW_LEGACY_V4_TESTS": "1"}):
                 with self.assertRaises(RuntimeError):
                     runner.run()
 

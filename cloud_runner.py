@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import re
 import sys
@@ -69,6 +68,7 @@ from src.utils.gcs_state_adapter import (
     PREPARED_DISPATCH_XLSX,
 )
 from src.database.db_manager import DatabaseManager
+from src.engine.account_validation import validate_live_account_positions
 
 _SM_ALREADY_COMPLETED = "ALREADY_COMPLETED"
 _SM_RESUME = "RESUME_PENDING_EMAIL"
@@ -150,46 +150,6 @@ def _validate_report_payload(payload: Any, run_id: str) -> None:
             f"REPORT_PAYLOAD_MISSING_FIELDS: run_id={run_id} missing={missing}. "
             "State commit, Gmail, and receipt creation are forbidden."
         )
-
-
-def validate_live_account_positions(
-    positions: Any,
-    *,
-    require_avg_buy_price: bool = False,
-) -> List[Dict[str, Any]]:
-    """Fail-Closed validation of live account positions before GCS state commit."""
-    if not isinstance(positions, list) or not positions:
-        raise ValueError("INVALID_LIVE_ACCOUNT_POSITIONS: empty or non-list positions")
-    seen: set[str] = set()
-    validated: List[Dict[str, Any]] = []
-    for item in positions:
-        if not isinstance(item, dict):
-            raise ValueError("INVALID_LIVE_ACCOUNT_POSITIONS: position item must be dict")
-        code = str(item.get("stock_code") or "").strip()
-        if not re.fullmatch(r"\d{6}|Q\d{6}", code):
-            raise ValueError(f"INVALID_LIVE_ACCOUNT_POSITIONS: invalid stock_code {code!r}")
-        if code in seen:
-            raise ValueError(f"INVALID_LIVE_ACCOUNT_POSITIONS: duplicate stock_code {code!r}")
-        seen.add(code)
-        required_fields = ("quantity", "current_price", "avg_buy_price") if (
-            require_avg_buy_price or "avg_buy_price" in item
-        ) else ("quantity", "current_price")
-        for field in required_fields:
-            raw = item.get(field)
-            if isinstance(raw, bool):
-                raise ValueError(f"INVALID_LIVE_ACCOUNT_POSITIONS: invalid {field} for {code}")
-            try:
-                num = float(raw)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"INVALID_LIVE_ACCOUNT_POSITIONS: non-numeric {field} for {code}"
-                ) from exc
-            if not math.isfinite(num) or num <= 0:
-                raise ValueError(
-                    f"INVALID_LIVE_ACCOUNT_POSITIONS: non-positive {field} for {code}"
-                )
-        validated.append(item)
-    return validated
 
 
 _SECRET_KEY_PATTERN = (
@@ -364,7 +324,12 @@ class CloudRunner:
             html_content=html_content,
             attachments=attachments,
         )
-        if not sent_success and os.getenv("STOCKBOT_TEST_MODE") != "1":
+        # The isolated test suite suppresses delivery failures by default, but an
+        # explicit legacy V4 regression run must exercise production failure semantics.
+        if not sent_success and (
+            os.getenv("STOCKBOT_TEST_MODE") != "1"
+            or os.getenv("STOCKBOT_ALLOW_LEGACY_V4_TESTS") == "1"
+        ):
             raise RuntimeError(
                 f"Gmail dispatch failed for {run_id} to {notifier.recipient_email}"
             )
@@ -899,9 +864,17 @@ class CloudRunner:
                 disclosures = DartAPIClient().get_recent_disclosures_briefing(
                     positions,
                     target_date=self.kst_now.strftime("%Y%m%d"),
+                    allow_latest_financial_fallback=False,
+                    include_financial_summary=False,
                 )
             except Exception as exc:
-                logger.warning("[CloudRunner MARKET_BRIEFING] DART disclosures skipped: %s", exc)
+                try:
+                    from src.api.dart_api import format_dart_exception
+
+                    safe_exc = format_dart_exception(exc)
+                except Exception:
+                    safe_exc = type(exc).__name__
+                logger.warning("[CloudRunner MARKET_BRIEFING] DART disclosures skipped: %s", safe_exc)
 
             prior_morning = load_morning_snapshot(self.state_dir, snapshot["request_date"])
             notifier = GmailNotifier()
@@ -996,9 +969,36 @@ class CloudRunner:
 
         from src.notifications.market_briefing_data import enabled as briefing_enabled
 
-        if briefing_enabled() and self.report_mode in ("INTRADAY", "POSTMARKET"):
-            return self._run_market_briefing_decoupled(manifest, current_generation, db)
+        if self.report_mode in ("INTRADAY", "POSTMARKET"):
+            if briefing_enabled():
+                logger.info(
+                    "[CloudRunner] MARKET_BRIEFING profile confirmed; "
+                    "using Stage A/B/C only (legacy V4 scan disabled)."
+                )
+                return self._run_market_briefing_decoupled(manifest, current_generation, db)
 
+            legacy_v4_test_only = (
+                os.getenv("STOCKBOT_TEST_MODE") == "1"
+                and os.getenv("STOCKBOT_ALLOW_LEGACY_V4_TESTS") == "1"
+            )
+            if not legacy_v4_test_only:
+                raise RuntimeError(
+                    "MARKET_BRIEFING_PROFILE_REQUIRED: "
+                    f"{self.report_mode} is a briefing-only Cloud Run mode. "
+                    "Set STOCKBOT_REPORT_PROFILE=MARKET_BRIEFING. "
+                    "Legacy V4 intraday/postmarket execution is disabled."
+                )
+            logger.warning(
+                "[CloudRunner TEST ONLY] Explicit legacy V4 regression path enabled; "
+                "this path requires both STOCKBOT_TEST_MODE=1 and STOCKBOT_ALLOW_LEGACY_V4_TESTS=1."
+            )
+        else:
+            raise RuntimeError(
+                f"UNSUPPORTED_FRESH_REPORT_MODE: {self.report_mode!r}; "
+                "SHADOW_SCAN must use its dedicated runner path."
+            )
+
+        # This legacy V4 branch is reachable only with the explicit test-only opt-in.
         from main import run_post_market_analysis
 
         logger.info(f"[CloudRunner FRESH] Executing V4 analysis ({self.report_mode})...")

@@ -67,6 +67,21 @@ class TestKiwoomOperationalAudit(unittest.TestCase):
         self.mock_json_dump = self.patcher_json_dump.start()
         self.addCleanup(self.patcher_json_dump.stop)
 
+        # Keep this PortfolioManager/API test suite fully offline and independent
+        # from the user's Google Sheets credentials or live market-data providers.
+        self.patcher_reconcile = patch(
+            "src.engine.portfolio_reconciler.PortfolioReconciler.reconcile",
+            return_value={"sync_status": "SUCCESS"},
+        )
+        self.patcher_reconcile.start()
+        self.addCleanup(self.patcher_reconcile.stop)
+        self.patcher_real_daily = patch(
+            "src.api.real_market_api.RealMarketAPIClient.get_real_daily_candles",
+            return_value=[],
+        )
+        self.patcher_real_daily.start()
+        self.addCleanup(self.patcher_real_daily.stop)
+
         self.db.execute_non_query("DELETE FROM portfolio_positions")
         self.db.execute_non_query("DELETE FROM stock_info")
         self.client = KiwoomAPIClient(
@@ -101,6 +116,40 @@ class TestKiwoomOperationalAudit(unittest.TestCase):
             codes = [p["stock_code"] for p in positions]
             self.assertIn("000490", codes)
             self.assertEqual(mock_post.call_count, 2)
+
+    def test_raw_account_rows_reject_invalid_values_before_deduplication(self):
+        """Malformed source rows and duplicate codes fail before any portfolio sync."""
+        self.client.RETRY_DELAYS = [0]
+        valid = {
+            "stk_cd": "A000490",
+            "stk_nm": "대동",
+            "rmnd_qty": "100",
+            "pur_pric": "8000",
+            "cur_prc": "8050",
+            "pred_close_pric": "8000",
+            "pur_amt": "800000",
+            "prft_rt": "0.6",
+        }
+        cases = [
+            ("zero_quantity", [{**valid, "rmnd_qty": "0"}]),
+            ("negative_quantity", [{**valid, "rmnd_qty": "-100"}]),
+            ("fractional_quantity", [{**valid, "rmnd_qty": "10.5"}]),
+            ("invalid_average_price", [{**valid, "pur_pric": "NaN"}]),
+            ("invalid_stock_code", [{**valid, "stk_cd": "BAD"}]),
+            ("invalid_current_price", [{**valid, "cur_prc": "broken"}]),
+            ("duplicate_stock_code", [valid.copy(), valid.copy()]),
+        ]
+
+        with patch("src.api.kiwoom_api._wait_for_kiwoom_account_tr"):
+            for case_name, rows in cases:
+                with self.subTest(case=case_name):
+                    response = MagicMock()
+                    response.status_code = 200
+                    response.json.return_value = {"acnt_evlt_remn_indv_tot": rows}
+                    response.headers = {"cont-yn": "N", "next-key": ""}
+                    with patch("requests.post", return_value=response):
+                        with self.assertRaisesRegex(RuntimeError, "INVALID_LIVE_ACCOUNT_POSITIONS"):
+                            self.client.get_account_positions()
 
     def test_02_second_page_failure_preserves_db_and_no_mail(self):
         """2. 두 번째 페이지 실패 -> 기존 DB 보존 및 메일 미발송 검증"""
@@ -318,7 +367,8 @@ class TestKiwoomOperationalAudit(unittest.TestCase):
         many_resps = []
         for p in range(1, 23):
             r = MagicMock(status_code=200, headers={"cont-yn": "Y", "next-key": f"UNIQUE_KEY_{p}"})
-            r.json.return_value = {"acnt_evlt_remn_indv_tot": [{"stk_cd": f"A96000{p % 10}", "stk_nm": f"종목_{p}", "rmnd_qty": "10", "pur_pric": "1000", "cur_prc": "1000", "pur_amt": "10000", "prft_rt": "0.0"}]}
+            # Unique valid codes ensure the MAX_PAGES guard is reached before duplicate-code validation.
+            r.json.return_value = {"acnt_evlt_remn_indv_tot": [{"stk_cd": f"A{960000 + p:06d}", "stk_nm": f"종목_{p}", "rmnd_qty": "10", "pur_pric": "1000", "cur_prc": "1000", "pur_amt": "10000", "prft_rt": "0.0"}]}
             many_resps.append(r)
 
         with patch("requests.post", side_effect=many_resps):

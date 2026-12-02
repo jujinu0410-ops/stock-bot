@@ -77,6 +77,37 @@ class TestPortfolioReconciler(unittest.TestCase):
         self.assertEqual(res["sync_status"], "FAILED")
         self.assertEqual(res["fail_reason"], "ZERO_VALID_POSITIONS_FOUND")
 
+    def test_invalid_payload_does_not_write_live_or_history_snapshots(self):
+        """Rejected account data must not overwrite local snapshots or touch Sheets."""
+        out_dir = self.state_dir / "data"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        live_file = out_dir / "PORTFOLIO_LIVE.json"
+        history_file = out_dir / "PORTFOLIO_LIVE_HISTORY.json"
+        live_before = b'{"sync_status":"SUCCESS","holdings_count":1}\n'
+        history_before = b'[{"sync_status":"SUCCESS","holdings_count":1}]\n'
+        live_file.write_bytes(live_before)
+        history_file.write_bytes(history_before)
+
+        duplicate = {
+            "stock_code": "005930",
+            "quantity": 10,
+            "avg_buy_price": 70000.0,
+            "current_price": 71000,
+        }
+        with patch.object(self.reconciler, "read_remote_config") as read_sheet:
+            with patch.object(self.reconciler, "write_remote_config") as write_sheet:
+                result = self.reconciler.reconcile(
+                    [duplicate.copy(), duplicate.copy()],
+                    sync_to_sheet=True,
+                )
+
+        self.assertEqual(result["sync_status"], "FAILED")
+        self.assertIn("INVALID_LIVE_POSITIONS", result["fail_reason"])
+        self.assertEqual(live_file.read_bytes(), live_before)
+        self.assertEqual(history_file.read_bytes(), history_before)
+        read_sheet.assert_not_called()
+        write_sheet.assert_not_called()
+
     # -------------------------------------------------------------------------
     # Strategy Validation Rule Unit Tests (Section 10)
     # -------------------------------------------------------------------------

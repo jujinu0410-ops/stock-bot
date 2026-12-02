@@ -67,7 +67,7 @@ function makeSheet(name, initialRows = []) {
   };
 }
 
-function buildSandbox(fetchHandler) {
+function buildSandbox(fetchHandler, fetchAllOverride) {
   const propsStore = {
     SIGNAL_API_URL: 'https://signal.example.test',
     SIGNAL_API_TOKEN: 'dummy-token',
@@ -130,7 +130,7 @@ function buildSandbox(fetchHandler) {
     SpreadsheetApp: { openById: () => book },
     MailApp: { sendEmail: msg => mails.push(msg) },
     UrlFetchApp: {
-      fetchAll: reqs => reqs.map(r => fetchHandler(r)),
+      fetchAll: fetchAllOverride ? fetchAllOverride : reqs => reqs.map(r => fetchHandler(r)),
       fetch: req => fetchHandler(req),
     },
     hmIsMarketWindow_: () => true,
@@ -220,4 +220,188 @@ function okResult(ticker) {
   assert.equal(mails.length, 0);
 }
 
-console.log('PASS: Apps Script skips non-retryable 500 retries, recovers transient 503, and includes failure diagnostics.');
+// 3. HTTP 429 (both item-level and batch-level) IS retryable: recovers once and
+//    queues persistent 429 into scan.retry with summarized error mail.
+{
+  const itemCalls = {};
+  const { sandbox, propsStore, mails } = buildSandbox(req => {
+    const body = JSON.parse(req.payload);
+    const results = body.items.map(it => {
+      itemCalls[it.ticker] = (itemCalls[it.ticker] || 0) + 1;
+      if (it.ticker === '069500' && itemCalls[it.ticker] === 1) {
+        return { ticker: it.ticker, status: 429, error: 'RATE_LIMITED', retryable: true };
+      }
+      return { ticker: it.ticker, status: 200, result: okResult(it.ticker) };
+    });
+    return {
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({ ok: true, engine_version: 'three-lists-v3-m30', results }),
+    };
+  });
+
+  const res = sandbox.umTick5mM30(new Date('2026-11-30T10:15:00+09:00'));
+  assert.equal(res.status, 'OK');
+  assert.equal(res.errors, 0);
+  assert.equal(itemCalls['069500'], 2, 'item-level 429 must be retried in same slot');
+  assert.equal(mails.length, 0);
+  assert.equal(JSON.parse(propsStore.UM2_P0_SCAN_ACTIVE).retry.length, 0);
+}
+{
+  let batchAttempts = 0;
+  const { sandbox, propsStore, mails } = buildSandbox(() => {
+    batchAttempts += 1;
+    return {
+      getResponseCode: () => 429,
+      getContentText: () => 'Too Many Requests',
+    };
+  });
+
+  const res = sandbox.umTick5mM30(new Date('2026-11-30T10:20:00+09:00'));
+  assert.equal(res.status, 'PARTIAL');
+  assert.ok(batchAttempts > 1, 'batch-level 429 must be retried');
+  const checkpoint = JSON.parse(propsStore.UM2_P0_SCAN_ACTIVE);
+  assert.ok(checkpoint.retry.length > 0, 'persistent 429 must enqueue retry tickers');
+  assert.equal(mails.length, 1);
+  assert.ok(mails[0].body.includes('BATCH_HTTP_429'));
+}
+
+// 4. Preserved live Dual VWAP / Six-Signal symbols & trigger entrypoints coexist
+//    with PR #13 diagnostics helper.
+{
+  const { sandbox } = buildSandbox(() => ({
+    getResponseCode: () => 200,
+    getContentText: () => JSON.stringify({ ok: true, engine_version: 'three-lists-v3-m30', results: [] }),
+  }));
+  for (const fn of [
+    'umPlanDualVwap_M30', 'umDualVwapTitle_M30', 'umSixSignalVisual_M30',
+    'umErrorSummary_M30', 'umDailyObvWma9Gate_M30', 'umStopNotified_M30',
+    'umTrackBreakeven_M30', 'umTick5mM30',
+  ]) {
+    assert.equal(typeof sandbox[fn], 'function', `${fn} must exist on live sandbox`);
+  }
+  assert.equal(vm.runInContext('UM30_DUAL_VWAP_KEY', sandbox), 'DAILY_DUAL_VWAP_BREAKOUT');
+  const summary = sandbox.umErrorSummary_M30([
+    [new Date(), '000490', 'HELD', 'ERROR', false, '', 'INTERNAL_NameError'],
+    [new Date(), '069500', 'ETF', 'ERROR', false, '', 'BATCH_HTTP_429'],
+    [new Date(), '114800', 'ETF', 'ERROR', false, '', 'BATCH_HTTP_429'],
+  ]);
+  assert.ok(summary.includes('BATCH_HTTP_429:2'));
+  assert.ok(summary.includes('INTERNAL_NameError:1'));
+  assert.ok(summary.includes('000490'));
+}
+
+// 5. Batch-level HTTP 500 (fetchAll path): executed ONCE only (zero transport
+//    retry, zero same-slot P0-5 retry), never queued into scan.retry, and
+//    diagnostics/mail are emitted cleanly.
+{
+  let fetchAllCalls = 0;
+  let fetchCalls = 0;
+  const { sandbox, propsStore, mails, sheets } = buildSandbox(
+    () => {
+      fetchCalls += 1;
+      return { getResponseCode: () => 500, getContentText: () => 'Internal Server Error' };
+    },
+    reqs => reqs.map(() => {
+      fetchAllCalls += 1;
+      return { getResponseCode: () => 500, getContentText: () => 'Internal Server Error' };
+    })
+  );
+
+  const res = sandbox.umTick5mM30(new Date('2026-11-30T10:25:00+09:00'));
+  assert.equal(fetchAllCalls, 1, 'batch HTTP 500 must make exactly 1 fetchAll HTTP call');
+  assert.equal(fetchCalls, 0, 'batch HTTP 500 must NOT trigger transport or same-slot UrlFetchApp.fetch retries');
+  assert.equal(res.status, 'PARTIAL');
+  assert.ok(res.errors >= 3, 'all slot work items in batch must fail once');
+  const checkpoint = JSON.parse(propsStore.UM2_P0_SCAN_ACTIVE);
+  assert.equal(checkpoint.retry.length, 0, 'batch HTTP 500 must NOT enqueue next-slot scan.retry');
+  assert.equal(mails.length, 1);
+  assert.ok(mails[0].body.includes(`API 확인 실패 ${res.errors}개 종목`));
+  assert.ok(mails[0].body.includes(`BATCH_HTTP_500:${res.errors}`));
+  assert.ok(mails[0].body.includes('000490'));
+  const errRows = sheets.UNIFIED_DECISIONS._rows.filter(r => r[3] === 'ERROR');
+  assert.equal(errRows.length, res.errors);
+  assert.ok(errRows.every(r => r[6] === 'BATCH_HTTP_500'));
+}
+
+// 6. Batch-level HTTP 500 on individual UrlFetchApp.fetch fallback path:
+//    when fetchAll throws and fallback UrlFetchApp.fetch returns HTTP 500, it
+//    still makes only 1 HTTP fallback call and never populates scan.retry.
+{
+  let fetchAllThrows = 0;
+  let fetchCalls = 0;
+  const { sandbox, propsStore, mails } = buildSandbox(
+    () => {
+      fetchCalls += 1;
+      return { getResponseCode: () => 500, getContentText: () => 'Internal Server Error' };
+    },
+    () => {
+      fetchAllThrows += 1;
+      throw new Error('transient fetchAll transport failure');
+    }
+  );
+
+  const res = sandbox.umTick5mM30(new Date('2026-11-30T10:30:00+09:00'));
+  assert.equal(fetchAllThrows, 1);
+  assert.equal(fetchCalls, 1, 'individual fetch fallback returning HTTP 500 must NOT be retried');
+  assert.equal(res.status, 'PARTIAL');
+  assert.ok(res.errors >= 3);
+  assert.equal(JSON.parse(propsStore.UM2_P0_SCAN_ACTIVE).retry.length, 0);
+  assert.equal(mails.length, 1);
+  assert.ok(mails[0].body.includes(`BATCH_HTTP_500:${res.errors}`));
+}
+
+// 7. Batch-level HTTP 503 MUST retain existing transport/slot retry & queue policy:
+//    transient batch 503 recovers cleanly; persistent batch 503 enqueues scan.retry.
+{
+  let fetchAllCalls = 0;
+  let fetchCalls = 0;
+  const { sandbox, propsStore, mails } = buildSandbox(
+    req => {
+      fetchCalls += 1;
+      const body = JSON.parse(req.payload);
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({
+          ok: true,
+          engine_version: 'three-lists-v3-m30',
+          results: body.items.map(it => ({ ticker: it.ticker, status: 200, result: okResult(it.ticker) })),
+        }),
+      };
+    },
+    reqs => reqs.map(() => {
+      fetchAllCalls += 1;
+      return { getResponseCode: () => 503, getContentText: () => 'Service Unavailable' };
+    })
+  );
+
+  const res = sandbox.umTick5mM30(new Date('2026-11-30T10:35:00+09:00'));
+  assert.equal(fetchAllCalls, 1);
+  assert.equal(fetchCalls, 1, 'batch HTTP 503 must trigger transport retry via UrlFetchApp.fetch');
+  assert.equal(res.status, 'OK');
+  assert.equal(res.errors, 0);
+  assert.equal(JSON.parse(propsStore.UM2_P0_SCAN_ACTIVE).retry.length, 0);
+  assert.equal(mails.length, 0);
+}
+{
+  let totalCalls = 0;
+  const { sandbox, propsStore, mails } = buildSandbox(
+    () => {
+      totalCalls += 1;
+      return { getResponseCode: () => 503, getContentText: () => 'Service Unavailable' };
+    },
+    reqs => reqs.map(() => {
+      totalCalls += 1;
+      return { getResponseCode: () => 503, getContentText: () => 'Service Unavailable' };
+    })
+  );
+
+  const res = sandbox.umTick5mM30(new Date('2026-11-30T10:40:00+09:00'));
+  assert.equal(res.status, 'PARTIAL');
+  assert.ok(totalCalls > 1, 'persistent batch HTTP 503 must be retried');
+  const checkpoint = JSON.parse(propsStore.UM2_P0_SCAN_ACTIVE);
+  assert.ok(checkpoint.retry.length > 0, 'persistent batch HTTP 503 must enqueue next-slot scan.retry');
+  assert.equal(mails.length, 1);
+  assert.ok(mails[0].body.includes(`BATCH_HTTP_503:${res.errors}`));
+}
+
+console.log('PASS: Apps Script blocks batch/fallback/item HTTP 500 retries, preserves 429/503 retries, and keeps live visuals.');

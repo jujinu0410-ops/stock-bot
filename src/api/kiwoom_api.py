@@ -1,12 +1,15 @@
 import socket
 import time
 import threading
+import re
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone, timedelta
 import requests
 import urllib3
 from typing import Dict, Any, List, Optional
 from config.settings import KIWOOM_APP_KEY, KIWOOM_APP_SECRET, KIWOOM_ACCOUNT_NO, KIWOOM_USE_MOCK
 from src.utils.logger import logger
+from src.engine.account_validation import validate_live_account_positions
 
 RETRYABLE_NETWORK_EXCEPTIONS = (
     socket.gaierror,
@@ -26,6 +29,41 @@ def _classify_network_exception(e: Exception) -> str:
     if isinstance(e, requests.exceptions.ConnectionError) or "Connection" in e_str or "Max retries exceeded" in e_str:
         return "CONNECTION_ERROR"
     return "NETWORK_ERROR"
+
+def _parse_account_decimal(
+    raw: Any,
+    *,
+    field: str,
+    stock_code: str,
+    allow_signed_price: bool = False,
+    allow_zero: bool = False,
+) -> Decimal:
+    """Parse an account field without silently converting malformed values to zero."""
+    raw_text = "" if raw is None else str(raw).strip()
+    if not raw_text:
+        if allow_zero:
+            return Decimal(0)
+        raise RuntimeError(
+            f"[Kiwoom API] INVALID_LIVE_ACCOUNT_POSITIONS: missing {field} for {stock_code}"
+        )
+    try:
+        value = Decimal(raw_text.replace(",", "").replace("원", "").replace(" ", ""))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"[Kiwoom API] INVALID_LIVE_ACCOUNT_POSITIONS: non-numeric {field} for {stock_code}"
+        ) from exc
+    if not value.is_finite():
+        raise RuntimeError(
+            f"[Kiwoom API] INVALID_LIVE_ACCOUNT_POSITIONS: non-finite {field} for {stock_code}"
+        )
+    if allow_signed_price:
+        value = abs(value)
+    if value < 0 or (value == 0 and not allow_zero):
+        raise RuntimeError(
+            f"[Kiwoom API] INVALID_LIVE_ACCOUNT_POSITIONS: non-positive {field} for {stock_code}"
+        )
+    return value
+
 
 def parse_kiwoom_price(val: Any) -> int:
     """
@@ -180,6 +218,7 @@ class KiwoomAPIClient:
         masked_acnt = clean_acnt[:4] + "****" + clean_acnt[-2:] if len(clean_acnt) >= 6 else "****"
 
         all_collected_positions = []
+        seen_account_codes = set()
         seen_next_keys = set()
         next_key = ""
         page = 1
@@ -241,8 +280,16 @@ class KiwoomAPIClient:
                 logger.error(f"[Kiwoom API] [Data Source: KIWOOM_LIVE] Page {page} JSON 파싱 실패: {e_json}")
                 raise RuntimeError(f"[Kiwoom API] Page {page} JSON 파싱 실패: {e_json}")
 
-            top_keys = list(data.keys()) if isinstance(data, dict) else []
-            items = data.get("acnt_evlt_remn_indv_tot", []) if isinstance(data, dict) else []
+            if not isinstance(data, dict):
+                raise RuntimeError(
+                    f"[Kiwoom API] INVALID_LIVE_ACCOUNT_POSITIONS: response body is not an object (page {page})"
+                )
+            top_keys = list(data.keys())
+            items = data.get("acnt_evlt_remn_indv_tot")
+            if not isinstance(items, list):
+                raise RuntimeError(
+                    f"[Kiwoom API] INVALID_LIVE_ACCOUNT_POSITIONS: holdings field is not a list (page {page})"
+                )
 
             # 응답 본문에 총종목 수 필드가 양의 정수로 제공되는 경우(선택적 필드)에만 보조 교차검증용으로 기록
             if isinstance(data, dict):
@@ -255,18 +302,65 @@ class KiwoomAPIClient:
 
             page_positions = []
             for item in items:
-                raw_code = item.get("stk_cd", "").replace("A", "").strip().zfill(6)
-                name = item.get("stk_nm", "").strip()
-                qty = parse_kiwoom_price(item.get("rmnd_qty", 0))
-                if qty <= 0:
-                    continue
-                avg_p = float(parse_kiwoom_price(item.get("pur_pric", 0.0)))
-                
-                # 3. 키움 가격 파서 공통 적용 및 원본 문자열 보존
+                if not isinstance(item, dict):
+                    raise RuntimeError(
+                        f"[Kiwoom API] INVALID_LIVE_ACCOUNT_POSITIONS: holding item is not an object (page {page})"
+                    )
+
+                raw_code = str(item.get("stk_cd") or "").strip().upper()
+                if raw_code.startswith("A") and len(raw_code) == 7:
+                    raw_code = raw_code[1:]
+                if not re.fullmatch(r"\d{6}|Q\d{6}", raw_code):
+                    raise RuntimeError(
+                        f"[Kiwoom API] INVALID_LIVE_ACCOUNT_POSITIONS: invalid stock_code {raw_code!r} (page {page})"
+                    )
+                if raw_code in seen_account_codes:
+                    raise RuntimeError(
+                        f"[Kiwoom API] INVALID_LIVE_ACCOUNT_POSITIONS: duplicate stock_code {raw_code!r}"
+                    )
+                seen_account_codes.add(raw_code)
+
+                name = str(item.get("stk_nm") or "").strip()
+                qty_value = _parse_account_decimal(
+                    item.get("rmnd_qty"),
+                    field="quantity",
+                    stock_code=raw_code,
+                )
+                if qty_value != qty_value.to_integral_value():
+                    raise RuntimeError(
+                        f"[Kiwoom API] INVALID_LIVE_ACCOUNT_POSITIONS: non-integer quantity for {raw_code}"
+                    )
+                qty = int(qty_value)
+                avg_value = _parse_account_decimal(
+                    item.get("pur_pric"),
+                    field="avg_buy_price",
+                    stock_code=raw_code,
+                )
+                avg_p = float(avg_value)
+
+                # Keep the broker's signed price notation, but reject malformed non-empty values.
                 raw_cur_prc_str = str(item.get("cur_prc", "")).strip()
                 raw_pred_close_str = str(item.get("pred_close_pric", "")).strip()
-                raw_cur_prc_val = parse_kiwoom_price(item.get("cur_prc"))
-                raw_pred_close_val = parse_kiwoom_price(item.get("pred_close_pric"))
+                raw_cur_prc_decimal = _parse_account_decimal(
+                    item.get("cur_prc"),
+                    field="current_price",
+                    stock_code=raw_code,
+                    allow_signed_price=True,
+                    allow_zero=True,
+                )
+                raw_cur_prc_val = int(round(float(raw_cur_prc_decimal)))
+                # pred_close_pric is a fallback only; do not reject an unused optional field.
+                if raw_cur_prc_val > 0:
+                    raw_pred_close_val = 0
+                else:
+                    raw_pred_close_decimal = _parse_account_decimal(
+                        item.get("pred_close_pric"),
+                        field="pred_close_price",
+                        stock_code=raw_code,
+                        allow_signed_price=True,
+                        allow_zero=True,
+                    )
+                    raw_pred_close_val = int(round(float(raw_pred_close_decimal)))
                 
                 # raw_balance_price: 키움 cur_prc 원문 파싱 숫자 (0이면 0 그대로 보존)
                 raw_balance_price = raw_cur_prc_val
@@ -355,12 +449,11 @@ class KiwoomAPIClient:
             else:
                 break
 
-        # 종목코드 중복 제거 (순서 보존)
-        unique_positions = {}
-        for p in all_collected_positions:
-            code = p["stock_code"]
-            unique_positions[code] = p
-        positions = list(unique_positions.values())
+        # Never deduplicate account rows: duplicate codes are rejected at source before any write.
+        positions = validate_live_account_positions(
+            all_collected_positions,
+            require_avg_buy_price=True,
+        )
 
         # 총종목 수 교차검증 (신뢰 가능한 총종목 수 필드가 제공된 경우)
         if reported_total_cnt > 0 and reported_total_cnt > len(positions):
@@ -376,7 +469,7 @@ class KiwoomAPIClient:
             logger.critical(f"[Kiwoom API] 🛑 [운영 Fallback 금지] 실계좌에서 수집된 종목이 0개입니다. (Acnt: {masked_acnt})")
             raise RuntimeError("키움 실계좌 잔고가 비정상적으로 0개 수집됨 (운영 Fallback 금지)")
 
-        logger.info(f"[Kiwoom API] 키움 REST API kt00018 실시간 계좌 잔고 전 페이지 수집 완료! (총 {page}페이지 수집, 중복제거 후 {len(positions)}개 종목: {[p['stock_code'] for p in positions]})")
+        logger.info(f"[Kiwoom API] 키움 REST API kt00018 실시간 계좌 잔고 전 페이지 수집 완료! (총 {page}페이지 수집, 검증 완료 {len(positions)}개 종목: {[p['stock_code'] for p in positions]})")
         return positions
 
     def _get_mock_account_positions(self) -> List[Dict[str, Any]]:

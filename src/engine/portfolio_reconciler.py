@@ -29,6 +29,7 @@ from uuid import NAMESPACE_URL, uuid5
 import requests
 
 from src.utils.logger import logger
+from src.engine.account_validation import validate_live_account_positions
 
 KST = timezone(timedelta(hours=9))
 
@@ -325,7 +326,7 @@ class PortfolioReconciler:
         return tok
 
     def validate_live_positions(self, live_positions: Optional[List[Dict[str, Any]]]) -> Tuple[bool, str]:
-        """Safety Gate: Verifies that live positions is a non-empty, valid list."""
+        """Safety Gate: Rejects the complete payload if any account row is malformed."""
         if live_positions is None:
             return False, "LIVE_POSITIONS_IS_NONE"
         if not isinstance(live_positions, list):
@@ -333,19 +334,30 @@ class PortfolioReconciler:
         if len(live_positions) == 0:
             return False, "EMPTY_LIVE_POSITIONS_REJECTED"
 
-        # Validate entries
-        valid_count = 0
-        for p in live_positions:
-            if not isinstance(p, dict):
-                continue
-            code = str(p.get("stock_code") or "").strip()
-            qty = int(p.get("quantity") or 0)
-            avg_p = float(p.get("avg_buy_price") or 0.0)
-            if code and qty > 0 and avg_p > 0:
-                valid_count += 1
-
-        if valid_count == 0:
-            return False, "ZERO_VALID_POSITIONS_FOUND"
+        try:
+            validate_live_account_positions(
+                live_positions,
+                require_avg_buy_price=True,
+                require_current_price=False,
+            )
+        except (TypeError, ValueError) as exc:
+            # Preserve the established diagnostic for a payload with no usable row.
+            has_any_positive_row = False
+            for item in live_positions:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    code = str(item.get("stock_code") or "").strip().upper()
+                    qty = float(item.get("quantity"))
+                    avg_price = float(item.get("avg_buy_price"))
+                except (TypeError, ValueError):
+                    continue
+                if code and qty > 0 and avg_price > 0:
+                    has_any_positive_row = True
+                    break
+            if not has_any_positive_row:
+                return False, "ZERO_VALID_POSITIONS_FOUND"
+            return False, f"INVALID_LIVE_POSITIONS: {exc}"
 
         return True, "VALID"
 
@@ -500,7 +512,7 @@ class PortfolioReconciler:
                 "positions": [],
                 "reconciliation_log": [f"RECONCILIATION_ABORTED: {reason}"]
             }
-            self._save_snapshots(failed_res)
+            # A rejected account payload must not overwrite either LIVE snapshot or history.
             return failed_res
 
         # 2. Build live positions lookup

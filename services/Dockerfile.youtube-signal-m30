@@ -1,0 +1,11 @@
+# Dedicated 30m youtube-signal-service overlay image.
+# Preserves the proven production Flask/Gunicorn runtime, port, user, and
+# entrypoint from signal-fix-service while updating only the M30 service files.
+FROM asia-northeast3-docker.pkg.dev/stock-monitoring-prod/stockbot-repo/signal-fix-service@sha256:c5be49c7a18d950690683dbd79d2ecaf93ef1a4f2663ad424714fff922237f54 AS runtime
+
+COPY --chown=stockbot:stockbot services/unified_scan_m30.py /app/services/unified_scan_m30.py
+COPY --chown=stockbot:stockbot services/youtube_signal_service_m30.py /app/services/youtube_signal_service_m30.py
+
+RUN PYTHONPYCACHEPREFIX=/tmp/pycache python -m py_compile \
+    /app/services/unified_scan_m30.py \
+    /app/services/youtube_signal_service_m30.py
