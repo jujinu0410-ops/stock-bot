@@ -5,6 +5,7 @@ on:
     branches:
       - fix/pr14-predeploy-hardening-20261202
       - fix/kiwoom-closing-sentinel-888888-20261202
+      - fix/pr14-cloudbuild-source-integrity-20261202
 
 permissions:
   contents: read
@@ -31,7 +32,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$GITHUB_REF_NAME" in
-            fix/pr14-predeploy-hardening-20261202|fix/kiwoom-closing-sentinel-888888-20261202) ;;
+            fix/pr14-predeploy-hardening-20261202|fix/kiwoom-closing-sentinel-888888-20261202|fix/pr14-cloudbuild-source-integrity-20261202) ;;
             *) echo "[FAIL] Unexpected branch: $GITHUB_REF_NAME"; exit 1 ;;
           esac
           actual_sha="$(git rev-parse HEAD)"
