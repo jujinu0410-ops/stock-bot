@@ -868,7 +868,13 @@ class CloudRunner:
                     include_financial_summary=False,
                 )
             except Exception as exc:
-                logger.warning("[CloudRunner MARKET_BRIEFING] DART disclosures skipped: %s", exc)
+                try:
+                    from src.api.dart_api import format_dart_exception
+
+                    safe_exc = format_dart_exception(exc)
+                except Exception:
+                    safe_exc = type(exc).__name__
+                logger.warning("[CloudRunner MARKET_BRIEFING] DART disclosures skipped: %s", safe_exc)
 
             prior_morning = load_morning_snapshot(self.state_dir, snapshot["request_date"])
             notifier = GmailNotifier()

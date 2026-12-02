@@ -8,7 +8,7 @@
 # Cloud Run Jobs, Scheduler, Secret Manager, Apps Script, Gmail, or Sheets.
 #
 # REQUIRED LOCAL PRE-FLIGHT (PowerShell, from repository root):
-#   if ((git branch --show-current) -ne "fix/m30-production-parity-20261130") { throw "Wrong branch" }
+#   if ((git branch --show-current) -ne "fix/pr14-predeploy-hardening-20261202") { throw "Wrong branch" }
 #   if (git status --porcelain) { throw "Working tree must be clean" }
 #   $sha = (git rev-parse HEAD).Trim()
 #   if ($sha -notmatch '^[0-9a-f]{40}$') { throw "Invalid HEAD SHA" }

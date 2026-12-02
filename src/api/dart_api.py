@@ -1,10 +1,13 @@
+import io
+import os
+import re
 import requests
 import zipfile
-import io
 import xml.etree.ElementTree as ET
 from datetime import datetime
-from zoneinfo import ZoneInfo
 from typing import Dict, Any, Optional, List, Tuple
+from urllib.parse import quote, quote_plus
+from zoneinfo import ZoneInfo
 from config.settings import DART_API_KEY
 from src.utils.logger import logger
 from src.api.dart_account_utils import is_revenue_account
@@ -13,6 +16,41 @@ from src.api.dart_account_utils import is_revenue_account
 KST = ZoneInfo("Asia/Seoul")
 KNOWN_ETF_CODES = {"088500", "161510", "371460", "484730", "490590"}
 INTERIM_REPORT_CODES = {"11013", "11012", "11014"}
+REDACTED_DART_KEY = "***REDACTED***"
+
+_CRTFC_KEY_QUERY_RE = re.compile(r"(?i)(crtfc_key\s*=\s*)([^\s&,'\"\)\]}]+)")
+_CRTFC_KEY_ENCODED_RE = re.compile(r"(?i)(crtfc_key%3d)(?:(?!%26)[^\s&,'\"\)\]}])+")
+_CRTFC_KEY_DICT_RE = re.compile(r"(?i)(['\"]crtfc_key['\"]\s*:\s*['\"])([^'\"]+)(['\"])")
+
+
+def sanitize_dart_secret(text: Any, api_key: Optional[str] = None) -> str:
+    """DART crtfc_key 및 URL/예외 문자열 내 인증키를 마스킹한다."""
+    if text is None:
+        return ""
+    sanitized = str(text)
+    sanitized = _CRTFC_KEY_QUERY_RE.sub(rf"\g<1>{REDACTED_DART_KEY}", sanitized)
+    sanitized = _CRTFC_KEY_ENCODED_RE.sub(rf"\g<1>{REDACTED_DART_KEY}", sanitized)
+    sanitized = _CRTFC_KEY_DICT_RE.sub(rf"\g<1>{REDACTED_DART_KEY}\g<3>", sanitized)
+
+    candidate_keys = []
+    for candidate in (api_key, DART_API_KEY, os.environ.get("DART_API_KEY")):
+        if candidate and isinstance(candidate, str):
+            stripped = candidate.strip()
+            if stripped and stripped != "YOUR_DART_API_KEY_HERE":
+                candidate_keys.append(stripped)
+
+    for key in sorted(set(candidate_keys), key=len, reverse=True):
+        for variant in (key, quote(key, safe=""), quote_plus(key)):
+            if variant:
+                sanitized = sanitized.replace(variant, REDACTED_DART_KEY)
+    return sanitized
+
+
+def format_dart_exception(exc: BaseException, api_key: Optional[str] = None) -> str:
+    """예외 유형은 보존하되 인증키가 노출되지 않도록 예외 메시지를 마스킹한다."""
+    exc_type = type(exc).__name__
+    sanitized_msg = sanitize_dart_secret(str(exc), api_key=api_key).strip()
+    return f"{exc_type}: {sanitized_msg}" if sanitized_msg else exc_type
 
 
 class DartAPIClient:
@@ -51,6 +89,9 @@ class DartAPIClient:
         self.api_key = api_key
         self.dynamic_map = {}
 
+    def _format_exception(self, exc: BaseException) -> str:
+        return format_dart_exception(exc, api_key=self.api_key)
+
     def is_valid_key(self) -> bool:
         return bool(self.api_key and self.api_key != "YOUR_DART_API_KEY_HERE")
 
@@ -76,7 +117,7 @@ class DartAPIClient:
                                 self.dynamic_map[stk_cd] = crp_cd
                         logger.info(f"[DART API] DART 고유코드 {len(self.dynamic_map)}개 동적 캐싱 완료")
             except Exception as e:
-                logger.error(f"[DART API] DART 고유코드 동적다운로드 실패: {e}")
+                logger.error(f"[DART API] DART 고유코드 동적다운로드 실패: {self._format_exception(e)}")
 
         # Fail-closed: 종목을 삼성전자 등 임의의 다른 회사 corp_code로 대체하지 않는다.
         return self.dynamic_map.get(stock_code, "")
@@ -159,7 +200,7 @@ class DartAPIClient:
                     parsed["corp_code"] = corp_code
                     return parsed
             except Exception as e:
-                logger.error(f"[DART API] {stock_code} {year}년 {reprt_code} {fs_div} 수집 예외: {e}")
+                logger.error(f"[DART API] {stock_code} {year}년 {reprt_code} {fs_div} 수집 예외: {self._format_exception(e)}")
         return None
 
     def get_financial_statement(self, stock_code: str, fiscal_year: int = 2025, reprt_code: str = "11011") -> Optional[Dict[str, Any]]:
@@ -396,7 +437,7 @@ class DartAPIClient:
                     parsed["corp_code"] = corp_code
                     return parsed
         except Exception as e:
-            logger.error(f"[DART API Fallback] {stock_code} 주요계정 API 오류: {e}")
+            logger.error(f"[DART API Fallback] {stock_code} 주요계정 API 오류: {self._format_exception(e)}")
 
         return self._get_fallback_data(stock_code, "SINGLE_ACCOUNT_FALLBACK_FAILED")
 
@@ -565,7 +606,7 @@ class DartAPIClient:
                             )
                             disclosures.append(briefing)
             except Exception as e:
-                logger.warning(f"[DART API] {name}({code}) 공시 검색 중 오류: {e}")
+                logger.warning(f"[DART API] {name}({code}) 공시 검색 중 오류: {self._format_exception(e)}")
 
         logger.info(f"[DART API] {target_date} 보유 종목 주요 DART 공시 {len(disclosures)}건 추출 완료")
         return disclosures
