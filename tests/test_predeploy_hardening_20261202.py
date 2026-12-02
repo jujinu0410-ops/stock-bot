@@ -90,6 +90,8 @@ class TestPredeployHardening20261202(unittest.TestCase):
             self.assertIn("SOURCE_COMMIT_SHA=$COMMIT_SHA", preflight["env"])
             self.assertIn("SOURCE_REPO_NAME=$REPO_NAME", preflight["env"])
             self.assertIn("SOURCE_TRIGGER_NAME=$TRIGGER_NAME", preflight["env"])
+            runner_script = preflight["args"][1]
+            self.assertIn(r"printf '%s\n'", runner_script)
 
     def test_m30_cloudbuild_requires_github_sha_and_dedicated_immutable_repository(self):
         text = (ROOT / "services" / "cloudbuild.youtube-signal-m30.yaml").read_text(encoding="utf-8")
@@ -123,6 +125,15 @@ class TestPredeployHardening20261202(unittest.TestCase):
             self.assertEqual(run_args[run_index + 1:run_index + 4], ["--rm", "--network", "none"])
             self.assertIn("$COMMIT_SHA", parsed["images"][0])
             self.assertIn("youtube-signal-m30-images", parsed["images"][0])
+            m30_script = steps[0]["args"][1]
+            self.assertIn(r"printf '%s\n'", m30_script)
+            continued_lines = [
+                line for line in m30_script.splitlines()
+                if line.strip().startswith(("gcloud artifacts repositories describe", "--project=", "--location="))
+            ]
+            self.assertEqual(len(continued_lines), 3)
+            self.assertTrue(all(line.endswith("\\") for line in continued_lines))
+            self.assertTrue(all(not line.endswith("\\\\") for line in continued_lines))
 
         sha_re = re.compile(r"^[0-9a-f]{40}$")
         self.assertIsNotNone(sha_re.match("439be4ab9c99c964eff566a4d99fc6e762c3b8ab"))
