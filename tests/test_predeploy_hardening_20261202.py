@@ -63,62 +63,71 @@ class TestPredeployHardening20261202(unittest.TestCase):
         self.assertIn("[FAIL] tests/test_daily_dual_vwap_m30.cjs", out)
         self.assertIn("Passed 4/5", out)
 
-    def test_cloudbuild_runner_yaml_updates_branch_and_preserves_guards(self):
+    def test_cloudbuild_runner_yaml_enforces_source_sha_network_and_immutable_tags(self):
         text = (ROOT / "cloudbuild.runner.yaml").read_text(encoding="utf-8")
-        non_comment = "\n".join(
+        non_comment = "\\n".join(
             line for line in text.splitlines() if not line.lstrip().startswith("#")
         )
-        self.assertIn('fix/pr14-predeploy-hardening-20261202', text)
-        self.assertNotIn('fix/m30-production-parity-20261130', text)
+        self.assertIn("SOURCE_COMMIT_SHA=$COMMIT_SHA", text)
+        self.assertIn("SOURCE_REPO_NAME=$REPO_NAME", text)
+        self.assertIn("SOURCE_TRIGGER_NAME=$TRIGGER_NAME", text)
         self.assertIn('^[0-9a-f]{40}$', text)
         self.assertIn('immutableTags', text)
-        self.assertNotIn(':latest', non_comment)
+        self.assertNotIn("_GIT_SHA", text)
+        self.assertNotIn(":latest", non_comment)
 
         if yaml is not None:
             parsed = yaml.safe_load(text)
-            self.assertEqual(
-                parsed["substitutions"]["_GIT_SHA"],
-                "REPLACE_WITH_FULL_40_CHARACTER_COMMIT_SHA",
-            )
-            self.assertEqual(
-                parsed["images"],
-                ["asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_GIT_SHA}"],
-            )
+            self.assertNotIn("_GIT_SHA", parsed.get("substitutions", {}))
+            self.assertIn("$COMMIT_SHA", parsed["images"][0])
+            run_steps = [step for step in parsed["steps"] if "run" in step.get("args", [])]
+            self.assertEqual(len(run_steps), 3)
+            for step in run_steps:
+                args = step["args"]
+                run_index = args.index("run")
+                self.assertEqual(args[run_index + 1:run_index + 4], ["--rm", "--network", "none"])
+            preflight = parsed["steps"][0]
+            self.assertIn("SOURCE_COMMIT_SHA=$COMMIT_SHA", preflight["env"])
+            self.assertIn("SOURCE_REPO_NAME=$REPO_NAME", preflight["env"])
+            self.assertIn("SOURCE_TRIGGER_NAME=$TRIGGER_NAME", preflight["env"])
 
-    def test_m30_cloudbuild_enforces_40char_git_sha_before_build(self):
+    def test_m30_cloudbuild_requires_github_sha_and_dedicated_immutable_repository(self):
         text = (ROOT / "services" / "cloudbuild.youtube-signal-m30.yaml").read_text(encoding="utf-8")
-        non_comment = "\n".join(
+        non_comment = "\\n".join(
             line for line in text.splitlines() if not line.lstrip().startswith("#")
         )
-        self.assertNotIn("m30-sha-required", text)
-        self.assertNotIn("_TAG", text)
+        self.assertNotIn("_GIT_SHA", text)
+        self.assertNotIn("stockbot-repo", non_comment)
         self.assertNotIn(":latest", non_comment)
+        self.assertIn("SOURCE_COMMIT_SHA=$COMMIT_SHA", text)
+        self.assertIn("SOURCE_REPO_NAME=$REPO_NAME", text)
+        self.assertIn("SOURCE_TRIGGER_NAME=$TRIGGER_NAME", text)
+        self.assertIn("immutableTags", text)
         self.assertIn("^[0-9a-f]{40}$", text)
 
         if yaml is not None:
             parsed = yaml.safe_load(text)
             subs = parsed["substitutions"]
             self.assertEqual(subs["_REGION"], "asia-northeast3")
-            self.assertEqual(subs["_REPOSITORY"], "stockbot-repo")
+            self.assertEqual(subs["_REPOSITORY"], "youtube-signal-m30-images")
             self.assertEqual(subs["_IMAGE"], "signal-fix-service")
-            self.assertRegex(subs["_GIT_SHA"], r"^REPLACE_WITH")
-            self.assertNotRegex(subs["_GIT_SHA"], r"^[0-9a-f]{40}$")
-
+            self.assertNotIn("_GIT_SHA", subs)
             steps = parsed["steps"]
-            self.assertEqual(steps[0]["id"], "validate-git-sha")
+            self.assertEqual(steps[0]["id"], "validate-source-and-immutable-repository")
             self.assertEqual(steps[1]["id"], "build-m30-service")
             self.assertEqual(steps[2]["id"], "verify-m30-service-runtime")
-
-            expected_image = "${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_IMAGE}:${_GIT_SHA}"
-            self.assertIn(expected_image, steps[1]["args"])
-            self.assertEqual(steps[2]["name"], expected_image)
-            self.assertEqual(parsed["images"], [expected_image])
+            self.assertIn("$COMMIT_SHA", steps[1]["args"][-2])
+            self.assertEqual(steps[2]["name"], "gcr.io/cloud-builders/docker")
+            run_args = steps[2]["args"]
+            run_index = run_args.index("run")
+            self.assertEqual(run_args[run_index + 1:run_index + 4], ["--rm", "--network", "none"])
+            self.assertIn("$COMMIT_SHA", parsed["images"][0])
+            self.assertIn("youtube-signal-m30-images", parsed["images"][0])
 
         sha_re = re.compile(r"^[0-9a-f]{40}$")
         self.assertIsNotNone(sha_re.match("439be4ab9c99c964eff566a4d99fc6e762c3b8ab"))
-        for bad in ("m30-sha-required", "REPLACE_WITH_FULL_40_CHARACTER_COMMIT_SHA", "latest", "439BE4AB9C99C964EFF566A4D99FC6E762C3B8AB", "abc", ""):
+        for bad in ("REPLACE_WITH_FULL_40_CHARACTER_COMMIT_SHA", "latest", "439BE4AB9C99C964EFF566A4D99FC6E762C3B8AB", "abc", ""):
             self.assertIsNone(sha_re.match(bad), bad)
-
 
 if __name__ == "__main__":
     unittest.main()
