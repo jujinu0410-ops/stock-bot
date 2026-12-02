@@ -497,11 +497,14 @@ class DartAPIClient:
         stock_list: List[Dict[str, Any]],
         target_date: Optional[str] = None,
         allow_latest_financial_fallback: bool = True,
+        include_financial_summary: bool = True,
     ) -> List[Dict[str, Any]]:
         """
         보유 종목(stock_list)의 주요 DART 공시와 메일 표시용 브리핑 데이터를 수집합니다.
         allow_latest_financial_fallback=False이면 특정 공시의 재무 조회만 수행하고,
         다른 최신 보고서를 순회하는 광범위한 재무 fallback은 생략합니다.
+        include_financial_summary=False이면 정기보고서 재무 조회(_fetch_financial_target/
+        get_financial_statement)를 모두 생략하고 공시 메타데이터만 반환합니다.
         """
         if not self.is_valid_key() or not stock_list:
             return []
@@ -558,6 +561,7 @@ class DartAPIClient:
                                 r_dt,
                                 stock_info=stock,
                                 allow_latest_financial_fallback=allow_latest_financial_fallback,
+                                include_financial_summary=include_financial_summary,
                             )
                             disclosures.append(briefing)
             except Exception as e:
@@ -575,8 +579,9 @@ class DartAPIClient:
         rcept_dt: str,
         stock_info: Dict[str, Any] = None,
         allow_latest_financial_fallback: bool = True,
+        include_financial_summary: bool = True,
     ) -> Dict[str, Any]:
-        """개별 공시 브리핑을 생성하되, 선택적으로 최신 보고서 전체 탐색 fallback을 허용한다."""
+        """개별 공시 브리핑을 생성하되, 선택적으로 재무 조회 및 최신 보고서 fallback을 제어한다."""
         link = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcept_no}"
 
         if any(k in report_nm for k in ["반기보고서", "분기보고서", "사업보고서"]):
@@ -597,14 +602,16 @@ class DartAPIClient:
                 q_yr = 2026
                 q_code = "11013"
 
-            corp_code = self.get_corp_code(code)
-            try:
-                fin = self._fetch_financial_target(code, corp_code, q_yr, q_code, is_recent=True)
-                # Runner keeps report-matched figures but skips a broad search across unrelated report periods.
-                if allow_latest_financial_fallback and (not fin or fin.get("revenue", 0) == 0):
-                    fin = self.get_financial_statement(code)
-            except Exception:
-                fin = None
+            fin = None
+            if include_financial_summary:
+                corp_code = self.get_corp_code(code)
+                try:
+                    fin = self._fetch_financial_target(code, corp_code, q_yr, q_code, is_recent=True)
+                    # Runner keeps report-matched figures but skips a broad search across unrelated report periods.
+                    if allow_latest_financial_fallback and (not fin or fin.get("revenue", 0) == 0):
+                        fin = self.get_financial_statement(code)
+                except Exception:
+                    fin = None
 
             if fin and fin.get("fiscal_year") == 2026 and fin.get("quarter_code") == "11012" and fin.get("revenue", 0) > 0:
                 rev_eok = fin.get("revenue", 0) / 100000000.0

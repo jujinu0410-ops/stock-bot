@@ -1,5 +1,7 @@
 """Compact Gmail-compatible Kiwoom-only briefing with inline styles and source provenance."""
+from datetime import datetime
 from html import escape
+import re
 from urllib.parse import urlparse
 from .market_briefing_data import FLOW_MARKETS, INDICES, SESSIONS, number, kst
 
@@ -25,10 +27,20 @@ def move(value, digits=2, suffix=''):
     return f'<span style="color:{color}">{arrow} {fmt(abs(value), digits)}{suffix}</span>'
 
 
+def _format_source_time(stamp):
+    """Format a valid HHMMSS source timestamp, or return '미제공' for missing/sentinel values."""
+    if not isinstance(stamp, str) or not re.fullmatch(r'\d{6}', stamp):
+        return '미제공'
+    try:
+        parsed = datetime.strptime(stamp, '%H%M%S')
+    except ValueError:
+        return '미제공'
+    return parsed.strftime('%H:%M:%S') if parsed.strftime('%H%M%S') == stamp else '미제공'
+
+
 def provenance(item):
     if not item: return '자료 미확보'
-    stamp = item.get('source_time')
-    stamp = f'{stamp[:2]}:{stamp[2:4]}:{stamp[4:]}' if stamp else '미제공'
+    stamp = _format_source_time(item.get('source_time'))
     queried = kst(item['queried_at']).strftime('%m/%d %H:%M:%S') if item.get('queried_at') else '미제공'
     return f'기준일 {esc(item.get("price_date") or item.get("source_date") or "미제공")} · 기준시각 {esc(stamp)}<br>조회 {queried} KST'
 

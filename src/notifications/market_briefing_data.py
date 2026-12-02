@@ -18,6 +18,43 @@ INDICES = [('KOSPI', '0', '001'), ('KOSDAQ', '1', '101'), ('KOSPI200', '2', '201
 REQUIRED_INDICES = ('KOSPI', 'KOSDAQ', 'KOSPI200')
 FLOW_MARKETS = ('KOSPI', 'KOSDAQ')
 KIWOOM_MIN_INTERVAL_SEC = 0.34
+KIWOOM_CLOSING_TIME_SENTINEL = '888888'
+_SECRET_KEY_PATTERN = (
+    r'(?:access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|'
+    r'api[_-]?key|api[_-]?secret|app[_-]?key|app[_-]?secret|'
+    r'secret[_-]?key|client[_-]?secret|x[-_]?api[-_]?key|'
+    r'authorization|secret|token|pass(?:word|wd))'
+)
+_QUOTED_BEARER_RE = re.compile(
+    r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*)(['\"])\s*bearer\s+(?:\\.|(?!\2).)*\2"
+)
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)(\bauthorization\s*[:=]\s*(?:bearer|basic|token|apikey|digest)\s+)(?!\[REDACTED\])[^\s\"',;&}\]]+"
+)
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+(?!\[REDACTED\])[^\s\"',;&}\]]+")
+_QUOTED_SECRET_KV_RE = re.compile(
+    rf"(?i)(['\"]?{_SECRET_KEY_PATTERN}['\"]?\s*[:=]\s*)(['\"])(?!Bearer \[REDACTED\]\2)(?!\[REDACTED\]\2)(?:\\.|(?!\2).)*\2"
+)
+_UNQUOTED_SECRET_KV_RE = re.compile(
+    rf"(?i)((?:(?<=[?&])|\b){_SECRET_KEY_PATTERN}\b\s*[:=]\s*)(?!Bearer \[REDACTED\])(?!\[REDACTED\])[^\s\"',;&}}\]]+"
+)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+
+
+def _safe_error_reason(exc):
+    """Format a concise, secret-free failure reason for diagnostic logs."""
+    if isinstance(exc, requests.RequestException):
+        resp = getattr(exc, 'response', None)
+        status = getattr(resp, 'status_code', None)
+        return f'{type(exc).__name__}(HTTP {status})' if status is not None else type(exc).__name__
+    msg = ' '.join(str(exc or '').split())
+    msg = _QUOTED_BEARER_RE.sub(r'\1\2Bearer [REDACTED]\2', msg)
+    msg = _AUTH_SCHEME_RE.sub(r'\1[REDACTED]', msg)
+    msg = _BEARER_RE.sub('Bearer [REDACTED]', msg)
+    msg = _QUOTED_SECRET_KV_RE.sub(r'\1\2[REDACTED]\2', msg)
+    msg = _UNQUOTED_SECRET_KV_RE.sub(r'\1[REDACTED]', msg)
+    msg = _JWT_RE.sub('[REDACTED]', msg)
+    return f'{type(exc).__name__}: {msg[:120]}' if msg else type(exc).__name__
 
 
 def enabled():
@@ -62,15 +99,21 @@ def parse_index(body, market, queried_at):
         raise ValueError('Index change/percentage mismatch')
     latest = next(iter(body.get('inds_cur_prc_tm') or []), {})
     stamp = latest.get('tm_n')
-    if stamp and not re.fullmatch(r'\d{6}', stamp):
-        raise ValueError('Invalid index source time')
+    source_time = None
     if stamp:
-        datetime.strptime(stamp, '%H%M%S')
+        if not re.fullmatch(r'\d{6}', stamp):
+            raise ValueError('Invalid index source time')
+        if stamp == KIWOOM_CLOSING_TIME_SENTINEL:
+            # Post-close ka20001 responses use tm_n='888888' as a closing sentinel; keep price reconciliation active.
+            source_time = None
+        else:
+            datetime.strptime(stamp, '%H%M%S')
+            source_time = stamp
         if abs(number(latest.get('cur_prc_n'))) != price:
             raise ValueError('Index top price/time-series mismatch')
     return dict(market=market, price=str(price), change=str(change), pct=str(pct),
                 source='KIWOOM ka20001', queried_at=kst(queried_at).isoformat(),
-                price_date=None, source_time=stamp, final=False,
+                price_date=None, source_time=source_time, final=False,
                 status='AVAILABLE', date_note='API 기준일 미제공')
 
 
@@ -225,7 +268,7 @@ class MarketBriefingCollector:
                     self.clock(),
                 )
             except (ValueError, KeyError, requests.RequestException) as exc:
-                logger.warning("Kiwoom ka20001 index fetch failed market=%s error=%s", market, type(exc).__name__)
+                logger.warning("Kiwoom ka20001 index fetch failed market=%s error=%s", market, _safe_error_reason(exc))
                 result['errors'].append(f"{market}: 키움(ka20001) 지수 조회/검증 실패 ({type(exc).__name__})")
         for market, mt in [('KOSPI', '0'), ('KOSDAQ', '1')]:
             try:
@@ -240,7 +283,7 @@ class MarketBriefingCollector:
                     self.clock(),
                 )
             except (ValueError, KeyError, requests.RequestException) as exc:
-                logger.warning("Kiwoom ka10051 spot flow failed market=%s error=%s", market, type(exc).__name__)
+                logger.warning("Kiwoom ka10051 spot flow failed market=%s error=%s", market, _safe_error_reason(exc))
                 result['errors'].append(f"{market}: 키움(ka10051) 현물 수급 조회/검증 실패 ({type(exc).__name__})")
         return result
 

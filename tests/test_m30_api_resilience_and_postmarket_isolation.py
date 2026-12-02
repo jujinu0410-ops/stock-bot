@@ -1368,7 +1368,10 @@ class TestVerificationGatesA_B_C(unittest.TestCase):
         portfolio_cls.return_value.sync_portfolio_from_kiwoom.assert_called_once()
         collector_cls.return_value.collect.assert_called_once()
         dart_client.get_recent_disclosures_briefing.assert_called_once_with(
-            positions, target_date="20261130"
+            positions,
+            target_date="20261130",
+            allow_latest_financial_fallback=False,
+            include_financial_summary=False,
         )
         send_email.assert_called_once()
 
@@ -1379,6 +1382,289 @@ class TestVerificationGatesA_B_C(unittest.TestCase):
         shadow_maintenance.assert_not_called()
         excel_export.assert_not_called()
         csv_export.assert_not_called()
+
+    def test_28_stage_a_real_portfolio_manager_and_reconciler_boundary(self):
+        """28. Stage A real PortfolioManager+PortfolioReconciler allows held-only 5-bar ATR date lookup, blocks 60-bar/TradingEngine, and preserves prewrite validation order."""
+        import importlib
+        from src.api.real_market_api import RealMarketAPIClient
+        from src.engine.portfolio_manager import PortfolioManager
+        from src.engine.portfolio_reconciler import PortfolioReconciler
+        from src.engine.trading_engine import TradingEngine
+
+        pm_mod = importlib.import_module("src.engine.portfolio_manager")
+
+        positions = [
+            {
+                "stock_code": "000490",
+                "stock_name": "대동",
+                "quantity": 10,
+                "avg_buy_price": 9000.0,
+                "current_price": 10000,
+                "raw_balance_price": 10000,
+                "raw_cur_prc_str": "10000",
+                "raw_pred_close_str": "9800",
+                "fallback_used": False,
+                "current_price_source": "KIWOOM_CUR_PRC",
+                "total_invested": 90000.0,
+                "eval_pnl_pct": 10.0,
+                "account_eval_pnl_amount": "9000",
+                "account_eval_pnl_pct": "10.0",
+                "account_eval_amount": "100000",
+                "account_purchase_amount": "90000",
+                "account_fees": "500",
+                "account_tax": "500",
+                "account_queried_at": "2026-11-30T15:50:10+09:00",
+            },
+            {
+                "stock_code": "005930",
+                "stock_name": "삼성전자",
+                "quantity": 5,
+                "avg_buy_price": 60000.0,
+                "current_price": 62000,
+                "raw_balance_price": 62000,
+                "raw_cur_prc_str": "62000",
+                "raw_pred_close_str": "61000",
+                "fallback_used": False,
+                "current_price_source": "KIWOOM_CUR_PRC",
+                "total_invested": 300000.0,
+                "eval_pnl_pct": 3.0,
+                "account_eval_pnl_amount": "9000",
+                "account_eval_pnl_pct": "3.0",
+                "account_eval_amount": "310000",
+                "account_purchase_amount": "300000",
+                "account_fees": "500",
+                "account_tax": "500",
+                "account_queried_at": "2026-11-30T15:50:10+09:00",
+            },
+        ]
+        snapshot = self._valid_snapshot()
+
+        header_21 = [
+            "TICKER", "EXCHANGE", "NAME", "QTY", "AVG_PRICE", "REF_CLOSE",
+            "STOP_PRICE", "STATUS", "BASE_DATE", "ENABLED", "TARGET1", "TARGET2",
+            "TARGET_SOURCE", "TARGET_BASE_DATE", "STRATEGY_STATUS", "STRATEGY_WARNING",
+            "ATR14", "BUY_TRAILING_DIST", "SELL_TRAILING_DIST", "ATR_BASE_DATE", "HOLDING_EPISODE",
+        ]
+        sheet_rows = [
+            header_21,
+            ["'000490", "KRX", "대동", "10", "9000", "9800", "8500", "ACTIVE", "2026-11-27", "TRUE", "11000", "12000", "MANUAL", "2026-11-27", "NORMAL", "", "300", "180", "120", "", ""],
+            ["'005930", "KRX", "삼성전자", "5", "60000", "61000", "55000", "ACTIVE", "2026-11-27", "TRUE", "70000", "75000", "MANUAL", "2026-11-27", "NORMAL", "", "1500", "900", "600", "2026-11-27", ""],
+        ]
+
+        with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING", "STOCKBOT_STATE_DIR": str(self.state_dir)}, clear=False):
+            seed_runner = self._new_briefing_runner()
+            self._seed_intraday_1335_bundle(seed_runner)
+
+        kiwoom_client = MagicMock()
+        kiwoom_client.is_valid_key.return_value = True
+        kiwoom_client.get_account_positions.return_value = positions
+
+        call_order: list[str] = []
+        candle_calls: list[tuple[str, int]] = []
+        orig_validate = pm_mod.validate_live_account_positions
+        orig_db_tx = PortfolioManager._update_portfolio_in_single_transaction
+        orig_reconcile = PortfolioReconciler.reconcile
+
+        def spy_validate(raw_positions, **kwargs):
+            call_order.append("validate")
+            return orig_validate(raw_positions, **kwargs)
+
+        def spy_db_tx(pm_self, pos_list):
+            call_order.append("db_tx")
+            return orig_db_tx(pm_self, pos_list)
+
+        def spy_reconcile(rec_self, live_pos, **kwargs):
+            call_order.append("reconcile")
+            return orig_reconcile(rec_self, live_pos, **kwargs)
+
+        def fake_get_candles(_self, stock_code, count=60):
+            candle_calls.append((stock_code, count))
+            return [
+                {"stk_date": "20261126", "close_price": 9700},
+                {"stk_date": "20261127", "close_price": 9800},
+            ]
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING", "STOCKBOT_STATE_DIR": str(self.state_dir)}, clear=False))
+            stack.enter_context(patch("src.api.kiwoom_api.KiwoomAPIClient", return_value=kiwoom_client))
+            stack.enter_context(patch.object(pm_mod, "validate_live_account_positions", side_effect=spy_validate))
+            stack.enter_context(patch.object(PortfolioManager, "_update_portfolio_in_single_transaction", autospec=True, side_effect=spy_db_tx))
+            stack.enter_context(patch.object(PortfolioReconciler, "reconcile", autospec=True, side_effect=spy_reconcile))
+            stack.enter_context(patch("src.engine.portfolio_reconciler.get_google_access_token", return_value="MOCK_TOKEN"))
+            stack.enter_context(patch.object(PortfolioReconciler, "read_remote_config", return_value=sheet_rows))
+            stack.enter_context(patch.object(PortfolioReconciler, "update_header_if_needed", return_value=None))
+            stack.enter_context(patch.object(PortfolioReconciler, "write_remote_config", return_value=21))
+            stack.enter_context(patch.object(RealMarketAPIClient, "get_real_daily_candles", autospec=True, side_effect=fake_get_candles))
+            trading_analysis = stack.enter_context(patch.object(TradingEngine, "analyze_stock"))
+            held_status = stack.enter_context(patch.object(PortfolioManager, "get_held_portfolio_status"))
+            col_cls = stack.enter_context(patch("src.notifications.market_briefing_data.MarketBriefingCollector"))
+            col_cls.return_value.collect.return_value = snapshot
+            dart_cls = stack.enter_context(patch("src.api.dart_api.DartAPIClient"))
+            dart_cls.return_value.get_recent_disclosures_briefing.return_value = []
+            stack.enter_context(patch("src.notifications.gmail_notifier.GmailNotifier.send_email", return_value=True))
+
+            runner = self._new_briefing_runner()
+            result = runner.run()
+
+        self.assertEqual(result["status"], "SUCCESS")
+        self.assertTrue(runner.state_adapter.has_dispatch_receipt(runner.run_id))
+
+        # Held-only conditional 5-bar lookup allowed; 60-bar and full TradingEngine forbidden.
+        self.assertEqual(candle_calls, [("000490", 5)])
+        self.assertTrue(all(code in {"000490", "005930"} and cnt == 5 for code, cnt in candle_calls))
+        trading_analysis.assert_not_called()
+        held_status.assert_not_called()
+
+        # Pre-write validation -> single DB transaction -> PortfolioReconciler order preserved.
+        self.assertEqual(call_order, ["validate", "db_tx", "reconcile"])
+        db_rows = self.db.execute_query("SELECT stock_code, quantity FROM portfolio_positions ORDER BY stock_code")
+        self.assertEqual([(r["stock_code"], r["quantity"]) for r in db_rows], [("000490", 10), ("005930", 5)])
+        live_snap_path = self.state_dir / "data" / "PORTFOLIO_LIVE.json"
+        self.assertTrue(live_snap_path.exists())
+        live_snap = json.loads(live_snap_path.read_text(encoding="utf-8"))
+        self.assertEqual(live_snap["sync_status"], "SUCCESS")
+        self.assertEqual(live_snap["holdings_count"], 2)
+
+        # Fail-closed check: duplicate account row aborts BEFORE DB write, reconciler, or GCS commit.
+        with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING", "STOCKBOT_STATE_DIR": str(self.state_dir)}, clear=False):
+            runner_dup = CloudRunner(
+                report_mode="POSTMARKET",
+                bucket_name="test-bucket",
+                storage_client=self.client,
+                state_dir=self.state_dir,
+                asof_dt=datetime.fromisoformat("2026-12-01T15:50:10+09:00"),
+                report_session="1550",
+            )
+            gen_before = self.client.bucket("test-bucket").blob("stockbot-state/current.json").generation
+            kiwoom_dup = MagicMock()
+            kiwoom_dup.is_valid_key.return_value = True
+            kiwoom_dup.get_account_positions.return_value = [dict(positions[0]), dict(positions[0])]
+            with ExitStack() as stack:
+                stack.enter_context(patch("src.api.kiwoom_api.KiwoomAPIClient", return_value=kiwoom_dup))
+                db_tx_spy = stack.enter_context(patch.object(PortfolioManager, "_update_portfolio_in_single_transaction", wraps=orig_db_tx, autospec=True))
+                rec_spy = stack.enter_context(patch.object(PortfolioReconciler, "reconcile", wraps=orig_reconcile, autospec=True))
+                col_dup = stack.enter_context(patch("src.notifications.market_briefing_data.MarketBriefingCollector"))
+                col_dup.return_value.collect.return_value = snapshot
+                with self.assertRaises(ValueError) as dup_exc:
+                    runner_dup.run()
+            self.assertIn("INVALID_LIVE_ACCOUNT_POSITIONS", str(dup_exc.exception))
+            db_tx_spy.assert_not_called()
+            rec_spy.assert_not_called()
+            self.assertEqual(self.client.bucket("test-bucket").blob("stockbot-state/current.json").generation, gen_before)
+
+    def test_29_stage_c_real_dart_client_disclosure_boundary(self):
+        """29. Stage C real DartAPIClient queries held-stock disclosures, preserves title/rcept_no/link, blocks get_financial_statement(), Excel/CSV, and SHADOW maintenance."""
+        from src.api.dart_api import DartAPIClient
+        from src.runtime.runtime_scheduler import RuntimeScheduler
+
+        positions = [
+            *self._valid_positions(),
+            {
+                "stock_code": "161510",
+                "stock_name": "PLUS 고배당주",
+                "quantity": 5,
+                "avg_buy_price": 14000,
+                "current_price": 14500,
+                "raw_balance_price": 14500,
+                "raw_cur_prc_str": "14500",
+                "raw_pred_close_str": "14400",
+                "fallback_used": False,
+                "current_price_source": "KIWOOM_CUR_PRC",
+                "total_invested": 70000.0,
+                "eval_pnl_pct": 3.29,
+                "account_eval_pnl_amount": "2300",
+                "account_eval_pnl_pct": "3.29",
+                "account_eval_amount": "72500",
+                "account_purchase_amount": "70000",
+                "account_fees": "100",
+                "account_tax": "100",
+                "account_queried_at": "2026-11-30T15:50:10+09:00",
+            },
+        ]
+        snapshot = self._valid_snapshot()
+
+        with patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING", "STOCKBOT_STATE_DIR": str(self.state_dir)}, clear=False):
+            seed_runner = self._new_briefing_runner()
+            self._seed_intraday_1335_bundle(seed_runner)
+
+        real_dart = DartAPIClient(api_key="TEST_DART_KEY")
+        dart_http_calls: list[tuple[str, dict]] = []
+        captured_html: list[str] = []
+
+        def fake_dart_get(url, params=None, **_kwargs):
+            params = dict(params or {})
+            dart_http_calls.append((url, params))
+            resp = MagicMock()
+            resp.status_code = 200
+            if url.endswith("/list.json"):
+                if params.get("corp_code") == "00109286":
+                    resp.json.return_value = {
+                        "status": "000",
+                        "list": [
+                            {"report_nm": "2026년 반기보고서", "rcept_no": "20261130000101", "rcept_dt": "20261130"},
+                            {"report_nm": "단일판매ㆍ공급계약체결", "rcept_no": "20261130000102", "rcept_dt": "20261130"},
+                        ],
+                    }
+                else:
+                    resp.json.return_value = {"status": "013", "list": []}
+            elif url.endswith("/fnlttSinglAcntAll.json"):
+                resp.json.return_value = {"status": "013", "message": "조회된 데이타가 없습니다."}
+            else:
+                raise AssertionError(f"Unexpected DART endpoint: {url}")
+            return resp
+
+        def capture_send_email(**kwargs):
+            captured_html.append(kwargs["html_content"])
+            return True
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, {"STOCKBOT_REPORT_PROFILE": "MARKET_BRIEFING", "STOCKBOT_STATE_DIR": str(self.state_dir)}, clear=False))
+            stack.enter_context(patch("src.api.kiwoom_api.KiwoomAPIClient", return_value=MagicMock()))
+            pm_cls = stack.enter_context(patch("src.engine.portfolio_manager.PortfolioManager"))
+            pm_cls.return_value.sync_portfolio_from_kiwoom.return_value = positions
+            col_cls = stack.enter_context(patch("src.notifications.market_briefing_data.MarketBriefingCollector"))
+            col_cls.return_value.collect.return_value = snapshot
+            stack.enter_context(patch("src.api.dart_api.DartAPIClient", return_value=real_dart))
+            stack.enter_context(patch("src.api.dart_api.requests.get", side_effect=fake_dart_get))
+            broad_fin_spy = stack.enter_context(patch.object(real_dart, "get_financial_statement", wraps=real_dart.get_financial_statement))
+            target_fin_spy = stack.enter_context(patch.object(real_dart, "_fetch_financial_target", wraps=real_dart._fetch_financial_target))
+            shadow_maintenance = stack.enter_context(patch.object(RuntimeScheduler, "_execute_outcome_maintenance"))
+            excel_export = stack.enter_context(patch.object(pd.DataFrame, "to_excel"))
+            csv_export = stack.enter_context(patch.object(pd.DataFrame, "to_csv"))
+            stack.enter_context(patch("src.notifications.gmail_notifier.GmailNotifier.send_email", side_effect=capture_send_email))
+
+            runner = self._new_briefing_runner()
+            result = runner.run()
+
+        self.assertEqual(result["status"], "SUCCESS")
+        self.assertTrue(runner.state_adapter.has_dispatch_receipt(runner.run_id))
+
+        list_calls = [(u, p) for u, p in dart_http_calls if u.endswith("/list.json")]
+        self.assertEqual(len(list_calls), 1)
+        self.assertEqual(list_calls[0][1]["corp_code"], "00109286")
+        self.assertEqual(list_calls[0][1]["bgn_de"], "20261130")
+
+        # Broad get_financial_statement and targeted CFS/OFS queries are both 0 when include_financial_summary=False.
+        broad_fin_spy.assert_not_called()
+        target_fin_spy.assert_not_called()
+        fin_calls = [p for u, p in dart_http_calls if u.endswith("/fnlttSinglAcntAll.json")]
+        self.assertEqual(fin_calls, [])
+
+        excel_export.assert_not_called()
+        csv_export.assert_not_called()
+        shadow_maintenance.assert_not_called()
+
+        self.assertEqual(len(captured_html), 1)
+        html_out = captured_html[0]
+        self.assertIn("2026년 반기보고서", html_out)
+        self.assertIn("단일판매ㆍ공급계약체결", html_out)
+        self.assertIn('data-disclosure-id="20261130000101"', html_out)
+        self.assertIn('data-disclosure-id="20261130000102"', html_out)
+        self.assertIn("https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261130000101", html_out)
+        self.assertIn("https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261130000102", html_out)
+        # Market briefing renderer displays title/receipt/link only (no summary/impact/guide prose).
+        for unrendered in ("정기보고서 접수", "수주 모멘텀", "트레일링 손절선"):
+            self.assertNotIn(unrendered, html_out)
 
 
 if __name__ == "__main__":

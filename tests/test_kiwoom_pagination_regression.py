@@ -62,8 +62,8 @@ class TestKiwoomPaginationRegression(unittest.TestCase):
             self.assertEqual(second_call_headers.get("cont-yn"), "Y")
             self.assertEqual(second_call_headers.get("next-key"), "NEXT_PAGE_KEY_123")
 
-    def test_02_pagination_deduplication(self):
-        """테스트 02: 페이지 간 중복 종목 발생 시 중복 제거 검증"""
+    def test_02_pagination_duplicate_stock_code_raises(self):
+        """테스트 02: 페이지 간 중복 종목코드 발생 시 자동 제거 없이 RuntimeError(INVALID_LIVE_ACCOUNT_POSITIONS)로 차단 검증"""
         item_a = {"stk_cd": "A000490", "stk_nm": "대동", "rmnd_qty": "100", "pur_pric": "8000.0", "cur_prc": "8100", "pur_amt": "800000.0", "prft_rt": "1.25"}
         item_b = {"stk_cd": "A004960", "stk_nm": "한신공영", "rmnd_qty": "200", "pur_pric": "11000.0", "cur_prc": "11200", "pur_amt": "2200000.0", "prft_rt": "1.8"}
 
@@ -78,11 +78,27 @@ class TestKiwoomPaginationRegression(unittest.TestCase):
         resp2.json.return_value = {"acnt_evlt_remn_indv_tot": [item_a]}
         resp2.headers = {"cont-yn": "N", "next-key": ""}
 
-        with patch("requests.post", side_effect=[resp1, resp2]):
-            positions = self.client.get_account_positions()
-            self.assertEqual(len(positions), 2)
-            codes = [p["stock_code"] for p in positions]
-            self.assertEqual(set(codes), {"000490", "004960"})
+        with patch("requests.post", side_effect=[resp1, resp2]) as mock_post:
+            with self.assertRaises(RuntimeError) as cm:
+                self.client.get_account_positions()
+            self.assertEqual(mock_post.call_count, 2)
+            msg = str(cm.exception)
+            self.assertIn("INVALID_LIVE_ACCOUNT_POSITIONS", msg)
+            self.assertIn("duplicate stock_code", msg)
+            self.assertIn("000490", msg)
+
+        with self.subTest("same_page_duplicate"):
+            resp_dup = MagicMock()
+            resp_dup.status_code = 200
+            resp_dup.json.return_value = {"acnt_evlt_remn_indv_tot": [item_a, item_a]}
+            resp_dup.headers = {"cont-yn": "N", "next-key": ""}
+            with patch("requests.post", return_value=resp_dup):
+                with self.assertRaises(RuntimeError) as cm_same:
+                    self.client.get_account_positions()
+                msg_same = str(cm_same.exception)
+                self.assertIn("INVALID_LIVE_ACCOUNT_POSITIONS", msg_same)
+                self.assertIn("duplicate stock_code", msg_same)
+                self.assertIn("000490", msg_same)
 
     def test_03_pagination_missing_next_key_raises(self):
         """테스트 03: cont-yn='Y'이나 next-key 누락 시 RuntimeError 발생 검증"""

@@ -865,6 +865,7 @@ class CloudRunner:
                     positions,
                     target_date=self.kst_now.strftime("%Y%m%d"),
                     allow_latest_financial_fallback=False,
+                    include_financial_summary=False,
                 )
             except Exception as exc:
                 logger.warning("[CloudRunner MARKET_BRIEFING] DART disclosures skipped: %s", exc)
