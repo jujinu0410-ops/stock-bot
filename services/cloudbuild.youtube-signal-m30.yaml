@@ -1,19 +1,49 @@
 # Dedicated 30m youtube-signal-service Cloud Build configuration.
-# Uses an immutable commit-SHA tag (_GIT_SHA) and NEVER writes or overwrites :latest.
+# Requires a GitHub-connected trigger for jujinu0410-ops/stock-bot.
+# The target repository is deliberately separate from shared stockbot-repo.
+# It must exist with immutable tags enabled before this pipeline can proceed.
+# Existing SHA tags cannot be overwritten; Artifact Registry enforces this at push.
 steps:
   - name: 'gcr.io/cloud-builders/gcloud'
-    id: 'validate-git-sha'
+    id: 'validate-source-and-immutable-repository'
     entrypoint: 'sh'
     env:
-      - 'GIT_SHA=${_GIT_SHA}'
+      - 'SOURCE_COMMIT_SHA=$COMMIT_SHA'
+      - 'SOURCE_REPO_NAME=$REPO_NAME'
+      - 'SOURCE_TRIGGER_NAME=$TRIGGER_NAME'
+      - 'TARGET_REGION=${_REGION}'
+      - 'TARGET_REPOSITORY=${_REPOSITORY}'
     args:
       - '-ceu'
       - |
-        printf '%s\n' "$GIT_SHA" | grep -Eq '^[0-9a-f]{40}$' || {
-          echo "[FAIL] _GIT_SHA must be a full 40-character lowercase commit SHA."
+        test "$PROJECT_ID" = "stock-monitoring-prod" || {
+          echo "[FAIL] Unexpected Cloud Build project."
           exit 1
         }
-        echo "[OK] _GIT_SHA format verified."
+        test -n "$SOURCE_TRIGGER_NAME" || {
+          echo "[FAIL] A GitHub-connected Cloud Build trigger is required."
+          exit 1
+        }
+        test "$SOURCE_REPO_NAME" = "stock-bot" || {
+          echo "[FAIL] Unexpected source repository."
+          exit 1
+        }
+        printf '%s\\n' "$SOURCE_COMMIT_SHA" | grep -Eq '^[0-9a-f]{40}$' || {
+          echo "[FAIL] Trigger-provided COMMIT_SHA must be a full 40-character lowercase commit SHA."
+          exit 1
+        }
+
+        gcloud artifacts repositories describe "$TARGET_REPOSITORY" \\
+          --project="$PROJECT_ID" \\
+          --location="$TARGET_REGION" \\
+          --format='value(dockerConfig.immutableTags)' > /tmp/m30-immutable-tags
+        grep -E '^(True|true)$' /tmp/m30-immutable-tags >/dev/null || {
+          echo "[FAIL] M30 Artifact Registry repository must exist with immutable tags enabled."
+          echo "[INFO] This build does not create or modify repository settings."
+          exit 1
+        }
+
+        echo "[OK] GitHub source provenance, commit SHA, and M30 immutable-tag policy verified."
 
   - name: 'gcr.io/cloud-builders/docker'
     id: 'build-m30-service'
@@ -24,21 +54,33 @@ steps:
       - '--target'
       - 'runtime'
       - '-t'
-      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_IMAGE}:${_GIT_SHA}'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_IMAGE}:$COMMIT_SHA'
       - '.'
 
-  - name: '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_IMAGE}:${_GIT_SHA}'
+  - name: 'gcr.io/cloud-builders/docker'
     id: 'verify-m30-service-runtime'
-    dir: '/app'
-    env:
-      - 'PYTHONPATH=/app'
-      - 'PYTHONDONTWRITEBYTECODE=1'
-      - 'STOCKBOT_CLOUD_MODE=1'
-      - 'STOCKBOT_STATE_DIR=/tmp/stockbot'
-      - 'STOCKBOT_TEST_MODE=1'
-      - 'TZ=Asia/Seoul'
-    entrypoint: 'python'
     args:
+      - 'run'
+      - '--rm'
+      - '--network'
+      - 'none'
+      - '--workdir'
+      - '/app'
+      - '--env'
+      - 'PYTHONPATH=/app'
+      - '--env'
+      - 'PYTHONDONTWRITEBYTECODE=1'
+      - '--env'
+      - 'STOCKBOT_CLOUD_MODE=1'
+      - '--env'
+      - 'STOCKBOT_STATE_DIR=/tmp/stockbot'
+      - '--env'
+      - 'STOCKBOT_TEST_MODE=1'
+      - '--env'
+      - 'TZ=Asia/Seoul'
+      - '--entrypoint'
+      - 'python'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_IMAGE}:$COMMIT_SHA'
       - '-c'
       - |
         import flask
@@ -55,13 +97,12 @@ steps:
         print(f"[M30 Service Verify] Flask={flask.__version__} Gunicorn={gunicorn.__version__} ATR={m30.ATR_SIGNAL_FRACTION}")
 
 images:
-  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_IMAGE}:${_GIT_SHA}'
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPOSITORY}/${_IMAGE}:$COMMIT_SHA'
 
 substitutions:
   _REGION: 'asia-northeast3'
-  _REPOSITORY: 'stockbot-repo'
+  _REPOSITORY: 'youtube-signal-m30-images'
   _IMAGE: 'signal-fix-service'
-  _GIT_SHA: 'REPLACE_WITH_FULL_40_CHARACTER_COMMIT_SHA'
 
 options:
   logging: CLOUD_LOGGING_ONLY
