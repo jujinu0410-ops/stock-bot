@@ -1,0 +1,13 @@
+*
+!Dockerfile
+!cloudbuild.test.yaml
+!cloudbuild.release.yaml
+!snapshot_base.py
+!verify_container.py
+!.dockerignore
+!.gcloudignore
+!overlay/
+!overlay/src/
+!overlay/src/notifications/
+!overlay/src/notifications/market_briefing_data.py
+!overlay/src/notifications/market_briefing_renderer.py

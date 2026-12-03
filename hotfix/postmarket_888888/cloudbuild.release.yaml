@@ -1,0 +1,104 @@
+# Release Cloud Build configuration for Option A postmarket 888888/999999 hotfix.
+# - Builds from pinned immutable production digest sha256:67fd7e35...
+# - Runs ALL 7 container checks inside `--network none` on the exact release image BEFORE push.
+# - Pushes ONLY the immutable SHA-tagged image to market-briefing-runner-images (never :latest).
+# - Does NOT touch Cloud Run Jobs, Scheduler, Secret Manager, Gmail, Sheets, or main branch.
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+substitutions:
+  _GIT_SHA: ''
+  _TAG: ''
+
+steps:
+  # Step 0: Fail closed on wrong project, invalid SHA/tag format, or mutable AR tags.
+  - name: gcr.io/cloud-builders/gcloud
+    id: preflight-sha-and-tag
+    entrypoint: sh
+    args:
+      - -ceu
+      - |
+        test "$PROJECT_ID" = "stock-monitoring-prod" || {
+          echo "[FAIL] Unexpected Cloud Build project."
+          exit 1
+        }
+        echo '${_GIT_SHA}' | grep -Eq '^[0-9a-f]{40}$$' || {
+          echo "[FAIL] _GIT_SHA must be a 40-char lowercase commit SHA."
+          exit 1
+        }
+        short_sha=$$(echo '${_GIT_SHA}' | cut -c1-7)
+        expected_tag="hotfix-postmarket-888888-999999-$${short_sha}"
+        test '${_TAG}' = "$${expected_tag}" || {
+          echo "[FAIL] _TAG must equal $${expected_tag}, got '${_TAG}'."
+          exit 1
+        }
+        immutable=$$(gcloud artifacts repositories describe market-briefing-runner-images \
+          --project="$PROJECT_ID" \
+          --location=asia-northeast3 \
+          --format='value(dockerConfig.immutableTags)')
+        echo "$$immutable" | grep -Eq '^(True|true)$$' || {
+          echo "[FAIL] market-briefing-runner-images must have immutableTags=true."
+          exit 1
+        }
+        echo "[OK-0] Preflight passed: project=$PROJECT_ID sha=${_GIT_SHA} tag=${_TAG} immutableTags=$$immutable"
+
+  # Step 1: Capture baseline /app SHA-256 manifest + unmodified 09:35/13:35 outputs from pinned digest.
+  - name: gcr.io/cloud-builders/docker
+    id: snapshot-base-manifest
+    entrypoint: sh
+    args:
+      - -ceu
+      - |
+        docker run --rm -i --network none \
+          -e STOCKBOT_CLOUD_MODE=1 \
+          -e STOCKBOT_STATE_DIR=/tmp/stockbot \
+          -e STOCKBOT_REPORT_PROFILE=MARKET_BRIEFING \
+          -e TZ=Asia/Seoul \
+          --entrypoint python \
+          asia-northeast3-docker.pkg.dev/stock-monitoring-prod/stockbot-repo/market-briefing-runner@sha256:67fd7e35b475b6272f77e584dc30dd8e919efc1776a665f41f8b141175c01a6a \
+          -B - < /workspace/snapshot_base.py > /workspace/base_snapshot.json
+
+  # Step 2: Build the exact immutable release image with OCI revision label = _GIT_SHA.
+  - name: gcr.io/cloud-builders/docker
+    id: build-hotfix-release
+    args:
+      - build
+      - --no-cache
+      - --build-arg
+      - HOTFIX_GIT_SHA=${_GIT_SHA}
+      - -f
+      - Dockerfile
+      - -t
+      - asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_TAG}
+      - .
+
+  # Step 3: Verify OCI revision label and run ALL 7 isolated checks on that EXACT built image.
+  - name: gcr.io/cloud-builders/docker
+    id: verify-container-isolated
+    entrypoint: sh
+    args:
+      - -ceu
+      - |
+        rev=$$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' \
+          asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_TAG})
+        test "$$rev" = "${_GIT_SHA}" || {
+          echo "[FAIL] OCI revision label mismatch: expected ${_GIT_SHA}, got $$rev"
+          exit 1
+        }
+        echo "[OK-LABEL] org.opencontainers.image.revision=$$rev"
+        chmod 0644 /workspace/verify_container.py /workspace/base_snapshot.json
+        cid=$$(docker create --network none \
+          -e STOCKBOT_CLOUD_MODE=1 \
+          -e STOCKBOT_STATE_DIR=/tmp/stockbot \
+          -e STOCKBOT_REPORT_PROFILE=MARKET_BRIEFING \
+          -e TZ=Asia/Seoul \
+          --entrypoint python \
+          asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_TAG} \
+          -B /tmp/verify_container.py /tmp/base_snapshot.json)
+        trap 'docker rm -f "$$cid" >/dev/null 2>&1 || true' EXIT
+        docker cp /workspace/verify_container.py "$$cid:/tmp/verify_container.py"
+        docker cp /workspace/base_snapshot.json "$$cid:/tmp/base_snapshot.json"
+        docker start -a "$$cid"
+
+images:
+  - 'asia-northeast3-docker.pkg.dev/$PROJECT_ID/market-briefing-runner-images/market-briefing-runner:${_TAG}'

@@ -1,0 +1,56 @@
+# Test-ONLY Cloud Build verification plan for Option A postmarket 888888/999999 hotfix.
+# - NO `images:` field and NO `docker push` step (cannot push to Artifact Registry).
+# - Runs container build & isolated verification (`--network none`, `USER stockbot`) on Cloud Build.
+# - Expected runtime: ~30-60s on default worker pool (e2-standard-2, 2,500 free build-min/month).
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  # Step 1: Capture baseline SHA-256 manifest + unmodified 09:35/13:35 outputs from pinned base digest.
+  - name: gcr.io/cloud-builders/docker
+    id: snapshot-base-manifest
+    entrypoint: sh
+    args:
+      - -ceu
+      - |
+        docker run --rm -i --network none \
+          -e STOCKBOT_CLOUD_MODE=1 \
+          -e STOCKBOT_STATE_DIR=/tmp/stockbot \
+          -e STOCKBOT_REPORT_PROFILE=MARKET_BRIEFING \
+          -e TZ=Asia/Seoul \
+          --entrypoint python \
+          asia-northeast3-docker.pkg.dev/stock-monitoring-prod/stockbot-repo/market-briefing-runner@sha256:67fd7e35b475b6272f77e584dc30dd8e919efc1776a665f41f8b141175c01a6a \
+          -B - < /workspace/snapshot_base.py > /workspace/base_snapshot.json
+
+  # Step 2: Build hotfix image locally inside Cloud Build daemon (local test tag only; never pushed).
+  - name: gcr.io/cloud-builders/docker
+    id: build-hotfix-local
+    args:
+      - build
+      - --no-cache
+      - -f
+      - Dockerfile
+      - -t
+      - hotfix-postmarket-test:local
+      - .
+
+  # Step 3: Verify /app/m30 import, stockbot uid=1000 & log write, sentinels, intraday parity, and immutability.
+  - name: gcr.io/cloud-builders/docker
+    id: verify-container-isolated
+    entrypoint: sh
+    args:
+      - -ceu
+      - |
+        chmod 0644 /workspace/verify_container.py /workspace/base_snapshot.json
+        cid=$$(docker create --network none \
+          -e STOCKBOT_CLOUD_MODE=1 \
+          -e STOCKBOT_STATE_DIR=/tmp/stockbot \
+          -e STOCKBOT_REPORT_PROFILE=MARKET_BRIEFING \
+          -e TZ=Asia/Seoul \
+          --entrypoint python \
+          hotfix-postmarket-test:local \
+          -B /tmp/verify_container.py /tmp/base_snapshot.json)
+        trap 'docker rm -f "$$cid" >/dev/null 2>&1 || true' EXIT
+        docker cp /workspace/verify_container.py "$$cid:/tmp/verify_container.py"
+        docker cp /workspace/base_snapshot.json "$$cid:/tmp/base_snapshot.json"
+        docker start -a "$$cid"
