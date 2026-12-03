@@ -23,4 +23,6 @@ class TestSourceAwareDispatchPolicy(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("PASS_COUNT 63 GROUPS 7 EVENTS 9", result.stdout)
+        self.assertIn("PASS_COUNT 108 GROUPS 9 EVENTS 12", result.stdout)
+        self.assertIn("OTHER_ETF_25_CHECKS 250", result.stdout)
+        self.assertIn("EXTRA_CHECKS 10 TOTAL_CHECKS 368", result.stdout)

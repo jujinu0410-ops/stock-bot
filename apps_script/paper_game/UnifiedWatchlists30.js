@@ -421,7 +421,7 @@ function umPlan_M30(item,result,old,now,observedAt=now) {
       (e.key==='BUY_CONFIRMED' && e.stage==='BUY_CONFIRMED') ||
       (isMarketProxy && (e.key==='MARKET_CRASH'||e.key==='MARKET_WEAK_EARLY')) ||
       (isMarketMail && (e.key==='DOWN_EARLY'||e.key==='DOWN_CONFIRMED'||
-        e.key==='OBV15_WARNING'||e.key==='SELL_PREP_WARNING'))
+        e.key==='ATR_DOWN_1_0'||e.key==='OBV15_WARNING'||e.key==='SELL_PREP_WARNING'))
     ))return;
     // A completed previous-day bearish daily bar is still historical evidence,
     // not a new decline confirmation during an independently verified live rebound.
